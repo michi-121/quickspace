@@ -1,0 +1,28 @@
+:root {
+  color-scheme: dark;
+  --bg: #16181c;
+  --panel: #1d2026;
+  --line: #2b2f37;
+  --text: #d7dbe2;
+  --muted: #8d95a1;
+  --accent: #5aa2ff;
+  --danger: #ff7b72;
+  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  font-size: 13px;
+  color: var(--text);
+  background: var(--bg);
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+}
+
+button,
+input {
+  font: inherit;
+  color: inherit;
+}

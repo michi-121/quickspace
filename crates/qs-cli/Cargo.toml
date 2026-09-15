@@ -9,3 +9,4 @@ publish.workspace = true
 [dependencies]
 qs-model.workspace = true
 qs-scan.workspace = true
+qs-view.workspace = true

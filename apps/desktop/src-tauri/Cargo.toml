@@ -1,0 +1,21 @@
+[package]
+name = "quickspace"
+description = "QuickSpace desktop app: Tauri shell around the scanner and treemap layout"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+tauri-build = { version = "2.6.3", features = [] }
+
+[dependencies]
+qs-model.workspace = true
+qs-scan.workspace = true
+qs-view.workspace = true
+tauri = { version = "2.11.5", features = [] }
+tauri-plugin-dialog = "2.7.3"
+serde = { version = "1.0", features = ["derive"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }

@@ -1,0 +1,621 @@
+//! What the UI shows of a scanned [`Tree`]: the nested treemap of one folder,
+//! packed into a binary frame.
+//!
+//! [`layout`] calls [`squarify`] once per folder, breadth first. The view
+//! folder's children fill the viewport, and each folder tile big enough to
+//! show contents gets its own children laid out inside it, below a name
+//! strip when there's room. It reads only the in-memory tree, so drilling
+//! into a folder is a layout of a subtree, never a rescan.
+//!
+//! The work depends on the viewport, not on the size of the tree:
+//! - children too small to see (under [`MIN_AREA`] square pixels) are merged
+//!   into one [`TileKind::Rest`] tile per folder *before* sorting, so a
+//!   folder holding 100 000 tiny files costs one linear pass over them;
+//! - folders whose inside is under [`MIN_NEST`] pixels wide or tall stay closed;
+//! - a layout never exceeds [`MAX_TILES`].
+//!
+//! Sizes are sizes on disk ([`qs_model::Node::alloc`]). Lengths are CSS pixels.
+
+use std::collections::VecDeque;
+use std::fmt::Write as _;
+use std::time::Instant;
+
+use qs_model::{Kind, NodeId, ROOT, Tree};
+use qs_treemap::{Rect, squarify};
+
+/// Gap between a folder tile's edges and its contents.
+pub const PAD: f64 = 2.0;
+/// Height of a folder's name strip. Only folder tiles at least
+/// [`HEADER_MIN_W`] by [`HEADER_MIN_H`] get one; smaller ones get [`PAD`].
+pub const HEADER: f64 = 16.0;
+pub const HEADER_MIN_W: f64 = 64.0;
+pub const HEADER_MIN_H: f64 = 44.0;
+/// A folder's contents are laid out only if the space for them is at least
+/// this wide and tall.
+pub const MIN_NEST: f64 = 6.0;
+/// Children that would get less area than this are merged into one tile.
+pub const MIN_AREA: f64 = 16.0;
+/// Upper bound on tiles per layout; deeper levels are dropped beyond it.
+pub const MAX_TILES: usize = 250_000;
+
+/// [`Tile::parent`] of the view folder's direct children.
+pub const NO_PARENT: u32 = u32::MAX;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TileKind {
+    File = 0,
+    Dir = 1,
+    Link = 2,
+    Other = 3,
+    /// The children of [`Tile::node`] too small to draw one by one.
+    Rest = 4,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Tile {
+    pub rect: Rect,
+    /// Index of the enclosing folder's tile, or [`NO_PARENT`]. Always lower
+    /// than this tile's own index, and the tiles sharing a parent are adjacent.
+    pub parent: u32,
+    /// The file or folder. For [`TileKind::Rest`], the folder whose children it merges.
+    pub node: NodeId,
+    pub kind: TileKind,
+    /// 0 for the view folder's direct children.
+    pub depth: u8,
+    /// [`qs_model`] `FLAG_*` bits.
+    pub flags: u8,
+    /// The folder's contents are laid out below a name strip.
+    pub header: bool,
+    /// Size on disk.
+    pub size: u64,
+    /// Folders: items below, at all depths. Rest: children merged. Otherwise 0.
+    pub items: u32,
+}
+
+/// Where a folder tile's contents go: below the name strip if the tile is
+/// big enough for one, otherwise inset by [`PAD`].
+pub fn content_rect(r: Rect) -> (Rect, bool) {
+    let header = r.w >= HEADER_MIN_W && r.h >= HEADER_MIN_H;
+    let top = if header { HEADER } else { PAD };
+    (
+        Rect::new(r.x + PAD, r.y + top, r.w - 2.0 * PAD, r.h - top - PAD),
+        header,
+    )
+}
+
+/// Lays out the contents of `folder`, nested, in a `width` by `height`
+/// viewport. Tiles come parents first (breadth first), and within one
+/// folder largest first. An unknown folder or an empty viewport gives no tiles.
+pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64) -> Vec<Tile> {
+    let mut tiles = Vec::new();
+    if folder as usize >= tree.len() {
+        return tiles;
+    }
+    let viewport = Rect::new(0.0, 0.0, width, height);
+    let mut queue = VecDeque::from([(NO_PARENT, folder, viewport, 0u8)]);
+    // (size, child); None stands for the merged small children.
+    let mut items: Vec<(u64, Option<NodeId>)> = Vec::new();
+
+    while let Some((parent, dir, bounds, depth)) = queue.pop_front() {
+        let d = tree.node(dir);
+        // Children smaller than this would get under MIN_AREA pixels.
+        let cutoff = d.alloc() as f64 * MIN_AREA / bounds.area();
+        items.clear();
+        let (mut rest_size, mut rest_count, mut rest_last) = (0u64, 0u32, ROOT);
+        for c in d.children() {
+            let size = tree.node(c).alloc();
+            if size == 0 {
+                continue;
+            }
+            if (size as f64) < cutoff {
+                rest_size += size;
+                rest_count += 1;
+                rest_last = c;
+            } else {
+                items.push((size, Some(c)));
+            }
+        }
+        match rest_count {
+            0 => {}
+            1 => items.push((rest_size, Some(rest_last))),
+            _ => items.push((rest_size, None)),
+        }
+
+        let placed = squarify(items.iter().map(|&(size, _)| size), bounds);
+        if tiles.len() + placed.len() > MAX_TILES {
+            break;
+        }
+        for t in placed {
+            let (size, child) = items[t.index];
+            let mut tile = Tile {
+                rect: t.rect,
+                parent,
+                node: dir,
+                kind: TileKind::Rest,
+                depth,
+                flags: 0,
+                header: false,
+                size,
+                items: rest_count,
+            };
+            if let Some(c) = child {
+                let n = tree.node(c);
+                tile.node = c;
+                tile.flags = n.flags();
+                tile.kind = match n.kind() {
+                    Kind::File => TileKind::File,
+                    Kind::Dir => TileKind::Dir,
+                    Kind::Link => TileKind::Link,
+                    Kind::Other => TileKind::Other,
+                };
+                tile.items = if n.kind() == Kind::Dir { n.items() } else { 0 };
+                if n.kind() == Kind::Dir && !n.children().is_empty() {
+                    let (inner, header) = content_rect(t.rect);
+                    if inner.w >= MIN_NEST && inner.h >= MIN_NEST {
+                        tile.header = header;
+                        let index = tiles.len() as u32;
+                        queue.push_back((index, c, inner, depth.saturating_add(1)));
+                    }
+                }
+            }
+            tiles.push(tile);
+        }
+    }
+    tiles
+}
+
+/// What to lay out: a folder and the viewport size.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub folder: NodeId,
+    pub width: f64,
+    pub height: f64,
+}
+
+/// Lays out `view` and encodes it with [`encode`], timing the layout.
+pub fn frame(tree: &Tree, view: View, extra: &str) -> Vec<u8> {
+    let start = Instant::now();
+    let tiles = layout(tree, view.folder, view.width, view.height);
+    let micros = start.elapsed().as_micros() as u64;
+    encode(tree, view, &tiles, micros, extra)
+}
+
+/// Frame magic, "QSV1".
+pub const MAGIC: [u8; 4] = *b"QSV1";
+
+/// Packs a layout into one buffer that JavaScript reads with typed-array
+/// views, without copying or parsing per tile. Little-endian throughout:
+///
+/// | Field     | Type               | Contents |
+/// |-----------|--------------------|----------|
+/// | magic     | 4 bytes            | [`MAGIC`] |
+/// | json_len  | u32                | byte length of the header |
+/// | header    | UTF-8 JSON         | see below |
+/// | rects     | f32 × 4n           | x, y, w, h per tile |
+/// | parent    | u32 × n            | [`Tile::parent`] |
+/// | node      | u32 × n            | [`Tile::node`] |
+/// | items     | u32 × n            | [`Tile::items`] |
+/// | meta      | u32 × n            | kind \| depth << 8 \| flags << 16 \| header << 24 |
+/// | size      | f64 × n            | [`Tile::size`] (exact below 2^53 bytes) |
+/// | name_end  | u32 × n            | end of each tile's name in `names` (Rest tiles have none) |
+/// | names     | bytes              | names, concatenated; WTF-8 on Windows |
+///
+/// Every field after `json_len` starts on a multiple of 8 bytes; the gaps are
+/// zeros. The header is an object with `folder`, `width`, `height`, `tiles`
+/// (n), `names` (bytes), `layout_us`, `size` and `items` of the folder,
+/// `path` (its full path), `sep` (the path separator) and `crumbs`
+/// (`[node, name]` pairs from the scan root down to the folder), followed by
+/// the members in `extra`, which must be empty or valid JSON members
+/// (e.g. `"scan":{...}`).
+pub fn encode(tree: &Tree, view: View, tiles: &[Tile], layout_us: u64, extra: &str) -> Vec<u8> {
+    let mut names = Vec::new();
+    let mut name_end = Vec::with_capacity(tiles.len());
+    for t in tiles {
+        if t.kind != TileKind::Rest {
+            names.extend_from_slice(tree.name(t.node));
+        }
+        name_end.push(names.len() as u32);
+    }
+
+    let mut header = String::with_capacity(256 + extra.len());
+    let known = (view.folder as usize) < tree.len();
+    let _ = write!(header, "{{\"folder\":{},\"width\":", view.folder);
+    json_num(&mut header, view.width);
+    header.push_str(",\"height\":");
+    json_num(&mut header, view.height);
+    let (size, items) = if known {
+        let n = tree.node(view.folder);
+        (n.alloc(), n.items())
+    } else {
+        (0, 0)
+    };
+    let _ = write!(
+        header,
+        ",\"tiles\":{},\"names\":{},\"layout_us\":{layout_us},\"size\":{size},\"items\":{items},\"sep\":",
+        tiles.len(),
+        names.len()
+    );
+    json_str(&mut header, std::path::MAIN_SEPARATOR_STR);
+    header.push_str(",\"path\":");
+    let mut crumbs = Vec::new();
+    if known {
+        json_str(&mut header, &tree.path_lossy(view.folder));
+        let mut id = Some(view.folder);
+        while let Some(n) = id {
+            crumbs.push(n);
+            id = tree.parent(n);
+        }
+    } else {
+        header.push_str("\"\"");
+    }
+    header.push_str(",\"crumbs\":[");
+    for (i, &id) in crumbs.iter().rev().enumerate() {
+        if i > 0 {
+            header.push(',');
+        }
+        let _ = write!(header, "[{id},");
+        json_str(&mut header, &String::from_utf8_lossy(tree.name(id)));
+        header.push(']');
+    }
+    header.push(']');
+    if !extra.is_empty() {
+        header.push(',');
+        header.push_str(extra);
+    }
+    header.push('}');
+
+    let n = tiles.len();
+    let mut out = Vec::with_capacity(16 + header.len() + n * 44 + names.len() + 64);
+    out.extend_from_slice(&MAGIC);
+    out.extend_from_slice(&(header.len() as u32).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    pad8(&mut out);
+    for t in tiles {
+        for v in [t.rect.x, t.rect.y, t.rect.w, t.rect.h] {
+            out.extend_from_slice(&(v as f32).to_le_bytes());
+        }
+    }
+    pad8(&mut out);
+    let columns: [&dyn Fn(&Tile) -> u32; 4] = [&|t| t.parent, &|t| t.node, &|t| t.items, &|t| {
+        t.kind as u32 | (t.depth as u32) << 8 | (t.flags as u32) << 16 | (t.header as u32) << 24
+    }];
+    for column in columns {
+        for t in tiles {
+            out.extend_from_slice(&column(t).to_le_bytes());
+        }
+        pad8(&mut out);
+    }
+    for t in tiles {
+        out.extend_from_slice(&(t.size as f64).to_le_bytes());
+    }
+    for end in name_end {
+        out.extend_from_slice(&end.to_le_bytes());
+    }
+    pad8(&mut out);
+    out.extend_from_slice(&names);
+    pad8(&mut out);
+    out
+}
+
+fn pad8(out: &mut Vec<u8>) {
+    out.resize(out.len().next_multiple_of(8), 0);
+}
+
+/// Appends `s` as a JSON string literal.
+pub fn json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn json_num(out: &mut String, v: f64) {
+    if v.is_finite() {
+        let _ = write!(out, "{v}");
+    } else {
+        out.push('0');
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use qs_model::NewEntry;
+
+    enum Spec {
+        File(String, u64),
+        Dir(String, Vec<Spec>),
+    }
+
+    fn file(name: &str, size: u64) -> Spec {
+        Spec::File(name.into(), size)
+    }
+
+    fn dir(name: &str, children: Vec<Spec>) -> Spec {
+        Spec::Dir(name.into(), children)
+    }
+
+    /// Builds a tree the way the walker does: each folder's children in one
+    /// contiguous block, numbered after it.
+    fn build(children: Vec<Spec>) -> Tree {
+        let mut tree = Tree::new(br"C:\data");
+        let mut next = ROOT + 1;
+        let mut queue = VecDeque::from([(ROOT, children)]);
+        while let Some((parent, kids)) = queue.pop_front() {
+            let first = next;
+            next += kids.len() as u32;
+            let (mut entries, mut names) = (Vec::new(), Vec::new());
+            for kid in &kids {
+                let (name, kind, size) = match kid {
+                    Spec::File(name, size) => (name, Kind::File, *size),
+                    Spec::Dir(name, _) => (name, Kind::Dir, 0),
+                };
+                entries.push(NewEntry {
+                    name_off: names.len() as u32,
+                    name_len: name.len() as u16,
+                    kind,
+                    flags: 0,
+                    size,
+                    alloc: size,
+                });
+                names.extend_from_slice(name.as_bytes());
+            }
+            tree.attach_children(parent, first, &entries, &names);
+            for (i, kid) in kids.into_iter().enumerate() {
+                if let Spec::Dir(_, sub) = kid {
+                    queue.push_back((first + i as u32, sub));
+                }
+            }
+        }
+        tree.validate().unwrap();
+        tree
+    }
+
+    /// root: big/{a/{x, y}, z}, photos/{p0..p29}, notes.txt
+    fn sample() -> Tree {
+        build(vec![
+            dir(
+                "big",
+                vec![
+                    dir("a", vec![file("x", 300_000), file("y", 100_000)]),
+                    file("z", 200_000),
+                ],
+            ),
+            dir(
+                "photos",
+                (0..30)
+                    .map(|i| file(&format!("p{i}.jpg"), 10_000 + i * 997))
+                    .collect(),
+            ),
+            file("notes.txt", 50_000),
+        ])
+    }
+
+    fn find(tree: &Tree, path: &[&str]) -> NodeId {
+        path.iter().fold(ROOT, |id, name| {
+            tree.node(id)
+                .children()
+                .find(|&c| tree.name(c) == name.as_bytes())
+                .unwrap()
+        })
+    }
+
+    fn inside(inner: Rect, outer: Rect) -> bool {
+        let tol = 1e-6;
+        inner.x >= outer.x - tol
+            && inner.y >= outer.y - tol
+            && inner.x + inner.w <= outer.x + outer.w + tol
+            && inner.y + inner.h <= outer.y + outer.h + tol
+    }
+
+    #[test]
+    fn direct_children_fill_the_viewport_in_proportion() {
+        let tree = sample();
+        let tiles = layout(&tree, ROOT, 600.0, 400.0);
+        let top: Vec<&Tile> = tiles.iter().filter(|t| t.parent == NO_PARENT).collect();
+        assert_eq!(top.len(), 3);
+        let total = tree.node(ROOT).alloc() as f64;
+        let area: f64 = top.iter().map(|t| t.rect.area()).sum();
+        assert!((area - 240_000.0).abs() < 1e-6);
+        for t in top {
+            assert_eq!(t.size, tree.node(t.node).alloc());
+            assert!((t.rect.area() - 240_000.0 * t.size as f64 / total).abs() < 1e-6);
+            assert_eq!(t.depth, 0);
+        }
+    }
+
+    #[test]
+    fn nested_tiles_sit_inside_their_folder_and_siblings_are_adjacent() {
+        let tree = sample();
+        let tiles = layout(&tree, ROOT, 900.0, 700.0);
+        assert!(tiles.iter().any(|t| t.depth == 2), "expected 3 levels");
+        let mut seen_parents = Vec::new();
+        for (i, t) in tiles.iter().enumerate() {
+            if t.parent != NO_PARENT {
+                let p = &tiles[t.parent as usize];
+                assert!((t.parent as usize) < i);
+                assert_eq!(p.kind, TileKind::Dir);
+                assert_eq!(tree.parent(t.node), Some(p.node));
+                assert_eq!(t.depth, p.depth + 1);
+                assert!(
+                    inside(t.rect, content_rect(p.rect).0),
+                    "{t:?} outside {p:?}"
+                );
+            }
+            if seen_parents.last() != Some(&t.parent) {
+                assert!(
+                    !seen_parents.contains(&t.parent),
+                    "siblings of {i} split up"
+                );
+                seen_parents.push(t.parent);
+            }
+        }
+        let big = tiles
+            .iter()
+            .find(|t| t.node == find(&tree, &["big"]))
+            .unwrap();
+        assert!(big.header, "a large folder gets a name strip");
+    }
+
+    #[test]
+    fn a_subfolder_layout_only_contains_that_subtree() {
+        let tree = sample();
+        let big = find(&tree, &["big"]);
+        let tiles = layout(&tree, big, 400.0, 300.0);
+        assert_eq!(tiles.len(), 4, "a, z, and a's x and y");
+        for t in &tiles {
+            let mut id = t.node;
+            while id != big {
+                id = tree.parent(id).expect("tile outside the folder");
+            }
+        }
+        let area: f64 = tiles
+            .iter()
+            .filter(|t| t.parent == NO_PARENT)
+            .map(|t| t.rect.area())
+            .sum();
+        assert!((area - 120_000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn tiny_children_merge_into_one_rest_tile() {
+        let mut kids: Vec<Spec> = (0..100_000).map(|i| file(&format!("f{i}"), 4096)).collect();
+        kids.push(file("huge.iso", 1 << 40));
+        let tree = build(vec![dir("cache", kids)]);
+        let cache = find(&tree, &["cache"]);
+
+        let tiles = layout(&tree, cache, 1920.0, 1080.0);
+        assert_eq!(tiles.len(), 2, "{tiles:?}");
+        let rest = tiles.iter().find(|t| t.kind == TileKind::Rest).unwrap();
+        assert_eq!(
+            (rest.node, rest.items, rest.size),
+            (cache, 100_000, 100_000 * 4096)
+        );
+
+        // A single small child keeps its own tile.
+        let tree = build(vec![file("big", 1 << 40), file("small", 1)]);
+        let tiles = layout(&tree, ROOT, 100.0, 100.0);
+        assert!(tiles.iter().all(|t| t.kind == TileKind::File), "{tiles:?}");
+        assert_eq!(tiles.len(), 2);
+    }
+
+    #[test]
+    fn unusable_views_give_no_tiles() {
+        let tree = sample();
+        for (folder, w, h) in [
+            (ROOT, 0.0, 100.0),
+            (ROOT, 100.0, f64::NAN),
+            (ROOT, f64::INFINITY, 100.0),
+            (tree.len() as u32, 100.0, 100.0),
+            (find(&tree, &["notes.txt"]), 100.0, 100.0),
+        ] {
+            assert!(layout(&tree, folder, w, h).is_empty(), "{folder} {w}x{h}");
+            let view = View {
+                folder,
+                width: w,
+                height: h,
+            };
+            let bytes = frame(&tree, view, "");
+            let (header, _) = split_header(&bytes);
+            assert!(
+                !header.contains("NaN") && !header.contains("inf"),
+                "{header}"
+            );
+        }
+    }
+
+    fn split_header(bytes: &[u8]) -> (&str, usize) {
+        assert_eq!(bytes[..4], MAGIC);
+        let len = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as usize;
+        let header = std::str::from_utf8(&bytes[8..8 + len]).unwrap();
+        (header, (8 + len).next_multiple_of(8))
+    }
+
+    #[test]
+    fn frames_decode_back_to_the_tiles() {
+        let tree = sample();
+        let a = find(&tree, &["big", "a"]);
+        let view = View {
+            folder: ROOT,
+            width: 800.0,
+            height: 500.0,
+        };
+        let tiles = layout(&tree, view.folder, view.width, view.height);
+        let bytes = encode(&tree, view, &tiles, 42, "\"scan\":{\"done\":true}");
+        assert_eq!(bytes.len() % 8, 0);
+
+        let (header, mut off) = split_header(&bytes);
+        let n = tiles.len();
+        assert!(header.starts_with(&format!(
+            "{{\"folder\":0,\"width\":800,\"height\":500,\"tiles\":{n},"
+        )));
+        assert!(header.contains(r#""sep":"#) && header.contains(r#""crumbs":[[0,"C:\\data"]]"#));
+        assert!(header.ends_with(r#","scan":{"done":true}}"#), "{header}");
+
+        let mut take = |bytes_per_tile: usize| {
+            let start = off;
+            off = (off + n * bytes_per_tile).next_multiple_of(8);
+            start
+        };
+        let (rects, parent, node, _items, meta, size, name_end) = (
+            take(16),
+            take(4),
+            take(4),
+            take(4),
+            take(4),
+            take(8),
+            take(4),
+        );
+        let u32_at = |base: usize, i: usize| {
+            u32::from_le_bytes(bytes[base + 4 * i..base + 4 * i + 4].try_into().unwrap())
+        };
+        let names_start = off;
+        let mut prev_end = 0;
+        for (i, t) in tiles.iter().enumerate() {
+            let x = f32::from_le_bytes(
+                bytes[rects + 16 * i..rects + 16 * i + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(x, t.rect.x as f32);
+            assert_eq!(u32_at(parent, i), t.parent);
+            assert_eq!(u32_at(node, i), t.node);
+            assert_eq!(u32_at(meta, i) & 0xff, t.kind as u32);
+            assert_eq!((u32_at(meta, i) >> 8) & 0xff, t.depth as u32);
+            let s = f64::from_le_bytes(bytes[size + 8 * i..size + 8 * i + 8].try_into().unwrap());
+            assert_eq!(s, t.size as f64);
+            let end = u32_at(name_end, i) as usize;
+            let name = &bytes[names_start + prev_end..names_start + end];
+            assert_eq!(name, tree.name(t.node));
+            prev_end = end;
+        }
+        assert_eq!((names_start + prev_end).next_multiple_of(8), bytes.len());
+
+        // Crumbs run from the scan root down to the folder.
+        let bytes = frame(&tree, View { folder: a, ..view }, "");
+        let (header, _) = split_header(&bytes);
+        let big = find(&tree, &["big"]);
+        assert!(
+            header.contains(&format!(
+                r#""crumbs":[[0,"C:\\data"],[{big},"big"],[{a},"a"]]"#
+            )),
+            "{header}"
+        );
+    }
+
+    #[test]
+    fn json_strings_are_escaped() {
+        let mut s = String::new();
+        json_str(&mut s, "a\"b\\c\n</script>日本");
+        assert_eq!(s, r#""a\"b\\c\u000a</script>日本""#);
+    }
+}

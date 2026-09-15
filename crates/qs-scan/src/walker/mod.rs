@@ -21,7 +21,8 @@ use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -37,12 +38,16 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 pub struct ScanOptions {
     /// Worker threads. Spinning disks want 1-2.
     pub threads: usize,
+    /// Set from any thread to stop the scan: folders not yet listed are
+    /// skipped, and [`scan`] returns [`io::ErrorKind::Interrupted`] soon after.
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl Default for ScanOptions {
     fn default() -> Self {
         ScanOptions {
             threads: default_threads(),
+            cancel: None,
         }
     }
 }
@@ -86,6 +91,12 @@ pub fn scan(
         ));
     }
     let (root, ctx) = dirread::open_root(path)?;
+    let cancelled = || {
+        options
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+    };
     let threads = options.threads.max(1);
     let (pool, locals) = Pool::new(threads);
     let next_id = AtomicU64::new(ROOT as u64 + 1);
@@ -102,6 +113,10 @@ pub fn scan(
                 .name(format!("qs-walk-{me}"))
                 .spawn_scoped(s, move || {
                     pool.run(me, &local, |job: Job| {
+                        // Dropping the job skips the folder and everything below it.
+                        if cancelled() {
+                            return;
+                        }
                         let dir = dirread::open(job.child);
                         walker.visit(job.node, dir, |child| pool.push(&local, child));
                     })
@@ -111,6 +126,9 @@ pub fn scan(
         drop(tx);
         builder.run(&rx, start, &mut progress);
     });
+    if cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "scan cancelled"));
+    }
 
     let Builder {
         mut tree,

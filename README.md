@@ -20,14 +20,36 @@ Implemented so far:
   the NT directory APIs; Linux and macOS use a `std::fs` baseline.
 - `crates/qs-treemap`: the squarified treemap layout (sizes in, rectangles
   out; no file system or UI code).
+- `crates/qs-view`: the nested treemap of one folder, pruned to screen size
+  and packed as a binary frame for the UI.
 - `crates/qs-cli`: a headless test harness.
+- `apps/desktop`: the Tauri 2 + Svelte 5 app. Scan a folder, watch the
+  treemap grow live, click folders to drill in (a layout of the in-memory
+  subtree, no rescan), breadcrumbs and Backspace to go back up, hover for
+  name, path and size. Verified on Windows so far.
 
-Not started: the MFT scanner and the UI. Scan timings are in
+Not started: the MFT scanner. Scan timings are in
 [docs/benchmarks.md](docs/benchmarks.md).
 
 ```sh
 cargo test --workspace
 cargo run --release -p qs-cli -- C:\ --top 20      # or any folder
+cargo run --release -p qs-cli -- C:\ -n 0 --layout 1920x1080   # time treemap frames
 cargo run --release -p qs-cli -- --help
 cargo run -p qs-treemap --example render -- --open   # treemap layout preview page
 ```
+
+The desktop app needs Node.js 20+ and the
+[Tauri prerequisites](https://v2.tauri.app/start/prerequisites/) (on
+Windows: the MSVC build tools and WebView2, which Windows 11 ships):
+
+```sh
+cd apps/desktop
+npm install
+npm run tauri dev                       # debug build with hot reload
+npm run tauri dev -- -- C:\Users        # ...scanning a folder at launch
+npx tauri build --no-bundle             # release exe in target/release
+```
+
+Layouts are timed in the status bar. Debug builds of the Rust side are
+much slower than release builds, so judge responsiveness on a release build.

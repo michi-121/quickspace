@@ -1,0 +1,11 @@
+[package]
+name = "qs-view"
+description = "QuickSpace views of a scanned tree: pruned nested treemap of one folder, packed as a binary frame for the UI (no I/O, no UI)"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+qs-model.workspace = true
+qs-treemap.workspace = true

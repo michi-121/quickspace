@@ -222,20 +222,32 @@ Implemented in `qs-scan/src/walker` (benchmarks: [benchmarks.md](benchmarks.md))
 - Target: about 60MB per 1M entries, the same as dua.
 
 ### Treemap and live updates
-- **Layout in Rust:** a squarified layout for the current view only,
-  dropping rectangles smaller than ~2-3px. The work and the data sent to
-  the UI depend on screen size, not file count. The layout itself is in
-  `qs-treemap`; pruning and the buffer format are still to do.
-- **Transfer:** packed binary via `tauri::ipc::Response`.
-- **Drawing:** WebGL2 draws the rectangles with cushion shading. Labels
-  and hover hit-testing run in the frontend, so hovering never crosses
+- **Layout in Rust:** a squarified layout for the current view only. The
+  work and the data sent to the UI depend on screen size, not file count.
+  `qs-treemap` has the layout; `qs-view` nests it over the tree, breadth
+  first:
+  - children that would get under 16 px² are merged into one "N small
+    items" tile before sorting;
+  - folders get a 16 px name strip when there's room;
+  - at most 250K tiles per layout.
+- **Transfer:** one binary frame per layout (format on `qs_view::encode`),
+  read in JavaScript through typed-array views without per-tile parsing.
+  Commands return it via `tauri::ipc::Response`, and scans stream it over
+  a `tauri::ipc::Channel`.
+- **Drawing:** WebGL2 draws all rectangles in one instanced call, with
+  cushion shading. Labels (a 2D canvas) and hover hit-testing (descending
+  the frame's folder tiles) run in the frontend, so hovering never crosses
   IPC.
-- **Drill-down:** on click, the GPU zooms the current picture right away
-  while the new layout loads, then fades it in. It feels instant even if
-  layout takes 30ms.
-- **During a walk:** layout refreshes about 10x/s, so the treemap grows
-  live like SpaceSniffer. MFT scans finish in seconds, so they only show
-  a progress bar.
+- **Drill-down:** a click is a layout of the clicked folder's in-memory
+  subtree. On the C: drive in benchmarks.md (3.97M nodes), frames take
+  0.5-5 ms in Rust and are 0.2-2.5 MB. Click to screen measured 6-17 ms
+  (median 8 ms) in the release app. The GPU zoom transition is optional
+  polish, not needed to feel instant.
+- **During a walk:** every progress report (10x/s) lays out the current
+  view of the partial tree and streams it, so the treemap grows live like
+  SpaceSniffer. Clicks during a walk retarget the next report (up to
+  ~100 ms). The finished tree then serves clicks directly. MFT scans finish
+  in seconds, so they may only need a progress bar.
 - **Phase 2:** live updates through the USN journal on NTFS, and the
   `notify` crate elsewhere.
 
@@ -310,7 +322,8 @@ quickspace/
 |   |   |   `-- live/           # Windows-only: volume handle, FSCTLs, USN journal
 |   |   `-- fuzz/
 |   |-- qs-proto/               # binary protocol between app and elevated helper
-|   |-- qs-treemap/             # squarified layout, small-rect pruning, buffer format
+|   |-- qs-treemap/             # squarified layout (sizes in, rectangles out)
+|   |-- qs-view/                # nested layout of one folder, pruning, binary frame format
 |   `-- qs-cli/                 # headless scanner for benchmarks and debugging
 |-- apps/
 |   |-- desktop/                # Tauri 2 app

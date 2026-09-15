@@ -4,10 +4,11 @@
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use qs_model::{FLAG_READ_ERROR, Kind, Node, ROOT, Tree};
 use qs_scan::{ScanOptions, default_threads, scan};
+use qs_view::View;
 
 const USAGE: &str = "\
 Usage: qs-cli <PATH> [options]
@@ -19,6 +20,8 @@ Options:
   -n, --top <N>      Rows per list [default: 20]; 0 prints only the summary
   -a, --apparent     Rank by logical size instead of size on disk
       --errors       List the folders that couldn't be read
+      --layout <WxH> Time the treemap frame (layout + encoding) of the root,
+                     the largest folders and the widest folder at WxH pixels
   -h, --help         Show this help";
 
 struct Args {
@@ -27,6 +30,7 @@ struct Args {
     top: usize,
     apparent: bool,
     errors: bool,
+    layout: Option<(f64, f64)>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -35,6 +39,7 @@ fn parse_args() -> Result<Args, String> {
     let mut top = 20;
     let mut apparent = false;
     let mut errors = false;
+    let mut layout = None;
     let mut args = std::env::args_os().skip(1);
     while let Some(arg) = args.next() {
         let mut number = |name: &str| -> Result<usize, String> {
@@ -50,6 +55,17 @@ fn parse_args() -> Result<Args, String> {
             Some("-n" | "--top") => top = number("--top")?,
             Some("-a" | "--apparent") => apparent = true,
             Some("--errors") => errors = true,
+            Some("--layout") => {
+                let value = args.next().ok_or("--layout needs a value")?;
+                layout = Some(
+                    value
+                        .to_str()
+                        .and_then(|v| v.split_once('x'))
+                        .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+                        .filter(|&(w, h): &(f64, f64)| w > 0.0 && h > 0.0)
+                        .ok_or("--layout: expected WxH, e.g. 1920x1080")?,
+                );
+            }
             Some(flag) if flag.starts_with('-') && flag.len() > 1 => {
                 return Err(format!("unknown option {flag}"));
             }
@@ -64,6 +80,7 @@ fn parse_args() -> Result<Args, String> {
         top,
         apparent,
         errors,
+        layout,
     })
 }
 
@@ -83,6 +100,7 @@ fn main() -> ExitCode {
     let live = std::io::stderr().is_terminal();
     let options = ScanOptions {
         threads: args.threads,
+        ..Default::default()
     };
     let result = scan(&args.path, &options, |_, stats| {
         if live {
@@ -191,7 +209,50 @@ fn main() -> ExitCode {
         println!("\nUnreadable folders");
         print_unreadable(tree);
     }
+    if let Some((width, height)) = args.layout {
+        time_layouts(tree, width, height);
+    }
     ExitCode::SUCCESS
+}
+
+/// What a click in the app costs: one frame of a folder, from the finished tree.
+fn time_layouts(tree: &Tree, width: f64, height: f64) {
+    let widest = (0..tree.len() as u32)
+        .max_by_key(|&id| tree.node(id).children().len())
+        .unwrap_or(ROOT);
+    let mut folders = vec![ROOT];
+    folders.extend(tree.top_n(8, |id, n| id != ROOT && n.kind() == Kind::Dir, Node::alloc));
+    folders.push(widest);
+
+    println!("\nTreemap frames at {width}x{height} (median of 7 runs)");
+    println!(
+        "  {:>8}  {:>7}  {:>9}  {:>9}  Folder",
+        "Time", "Tiles", "Frame", "Children"
+    );
+    for id in folders {
+        let view = View {
+            folder: id,
+            width,
+            height,
+        };
+        let mut runs: Vec<Duration> = Vec::new();
+        let mut bytes = 0;
+        for _ in 0..7 {
+            let start = Instant::now();
+            bytes = qs_view::frame(tree, view, "").len();
+            runs.push(start.elapsed());
+        }
+        runs.sort();
+        let tiles = qs_view::layout(tree, id, width, height).len();
+        println!(
+            "  {:>5.2} ms  {:>7}  {:>9}  {:>9}  {}",
+            runs[runs.len() / 2].as_secs_f64() * 1e3,
+            group(tiles as u64),
+            human(bytes as u64),
+            group(tree.node(id).children().len() as u64),
+            tree.path_lossy(id)
+        );
+    }
 }
 
 fn print_unreadable(tree: &Tree) {

@@ -4,6 +4,8 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use qs_model::{Kind, ROOT, Tree};
 use qs_scan::{ScanOptions, scan};
@@ -100,9 +102,14 @@ fn matches_reference_walk_at_every_thread_count() {
     let expected = reference(&dir.0);
 
     for threads in [1, 2, 7, 40] {
-        let result = scan(&dir.0, &ScanOptions { threads }, |partial, _| {
-            partial.validate().unwrap()
-        })
+        let result = scan(
+            &dir.0,
+            &ScanOptions {
+                threads,
+                ..Default::default()
+            },
+            |partial, _| partial.validate().unwrap(),
+        )
         .unwrap();
         result.tree.validate().unwrap();
         assert_eq!(result.stats.files as usize, files, "threads={threads}");
@@ -121,9 +128,16 @@ fn matches_reference_walk_at_every_thread_count() {
 fn children_are_contiguous_and_numbered_after_their_parent() {
     let dir = TempDir::new("layout");
     populate(&dir.0);
-    let tree = scan(&dir.0, &ScanOptions { threads: 8 }, |_, _| {})
-        .unwrap()
-        .tree;
+    let tree = scan(
+        &dir.0,
+        &ScanOptions {
+            threads: 8,
+            ..Default::default()
+        },
+        |_, _| {},
+    )
+    .unwrap()
+    .tree;
     for id in 0..tree.len() as u32 {
         for child in tree.node(id).children() {
             assert!(child > id);
@@ -139,6 +153,18 @@ fn rejects_a_file_as_root() {
     fs::write(&file, b"x").unwrap();
     assert!(scan(&file, &ScanOptions::default(), |_, _| {}).is_err());
     assert!(scan(&dir.0.join("missing"), &ScanOptions::default(), |_, _| {}).is_err());
+}
+
+#[test]
+fn a_cancelled_scan_stops_and_reports_interrupted() {
+    let dir = TempDir::new("cancel");
+    populate(&dir.0);
+    let options = ScanOptions {
+        threads: 4,
+        cancel: Some(Arc::new(AtomicBool::new(true))),
+    };
+    let err = scan(&dir.0, &options, |_, _| {}).err().unwrap();
+    assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
 }
 
 #[cfg(windows)]
@@ -183,7 +209,15 @@ fn hard_links_count_once() {
     fs::hard_link(dir.0.join("big"), sub.join("big-thrice")).unwrap();
     fs::write(sub.join("small"), vec![0u8; 700]).unwrap();
 
-    let result = scan(&dir.0, &ScanOptions { threads: 4 }, |_, _| {}).unwrap();
+    let result = scan(
+        &dir.0,
+        &ScanOptions {
+            threads: 4,
+            ..Default::default()
+        },
+        |_, _| {},
+    )
+    .unwrap();
     let tree = &result.tree;
     tree.validate().unwrap();
     assert_eq!(tree.node(ROOT).size(), 50_700);

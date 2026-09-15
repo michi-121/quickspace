@@ -1,0 +1,189 @@
+// Typed wrappers for the Rust commands, and the decoder for qs_view frames.
+// The frame format is documented on `qs_view::encode`.
+
+import { Channel, invoke } from '@tauri-apps/api/core';
+
+export interface View {
+  folder: number;
+  width: number;
+  height: number;
+}
+
+export interface ScanProgress {
+  files: number;
+  dirs: number;
+  unreadable: number;
+  elapsed_ms: number;
+}
+
+export interface ScanSummary extends ScanProgress {
+  nodes: number;
+  tree_bytes: number;
+}
+
+export interface FrameHeader {
+  folder: number;
+  width: number;
+  height: number;
+  tiles: number;
+  names: number;
+  layout_us: number;
+  /** Size on disk of the folder. */
+  size: number;
+  items: number;
+  sep: string;
+  path: string;
+  /** [node, name] from the scan root down to the folder. */
+  crumbs: [number, string][];
+  /** Present on frames sent while scanning. */
+  scan?: ScanProgress;
+}
+
+export const Kind = { File: 0, Dir: 1, Link: 2, Other: 3, Rest: 4 } as const;
+export const NO_PARENT = 0xffff_ffff;
+export const FLAG_READ_ERROR = 1;
+
+const MAGIC = 0x3156_5351; // "QSV1" little-endian
+const utf8 = new TextDecoder();
+const align8 = (n: number) => (n + 7) & ~7;
+
+export class Frame {
+  readonly header: FrameHeader;
+  readonly byteLength: number;
+  readonly count: number;
+  /** x, y, w, h per tile, in CSS pixels of `header.width` x `header.height`. */
+  readonly rects: Float32Array;
+  readonly parent: Uint32Array;
+  readonly node: Uint32Array;
+  readonly items: Uint32Array;
+  readonly meta: Uint32Array;
+  readonly size: Float64Array;
+  readonly nameEnd: Uint32Array;
+  readonly names: Uint8Array;
+  /** Tiles in the view folder itself are 0..topCount; a folder tile's are childStart..+childCount. */
+  readonly topCount: number;
+  readonly childStart: Uint32Array;
+  readonly childCount: Uint32Array;
+
+  private constructor(buf: ArrayBuffer) {
+    const u32 = new Uint32Array(buf, 0, 2);
+    if (u32[0] !== MAGIC) throw new Error('not a QuickSpace frame');
+    const headerLen = u32[1];
+    this.byteLength = buf.byteLength;
+    this.header = JSON.parse(utf8.decode(new Uint8Array(buf, 8, headerLen)));
+    const n = (this.count = this.header.tiles);
+
+    let off = align8(8 + headerLen);
+    const take = <T>(make: (b: ArrayBuffer, o: number, l: number) => T, bytesEach: number, len: number): T => {
+      const view = make(buf, off, len);
+      off = align8(off + len * bytesEach);
+      return view;
+    };
+    this.rects = take((b, o, l) => new Float32Array(b, o, l), 4, 4 * n);
+    this.parent = take((b, o, l) => new Uint32Array(b, o, l), 4, n);
+    this.node = take((b, o, l) => new Uint32Array(b, o, l), 4, n);
+    this.items = take((b, o, l) => new Uint32Array(b, o, l), 4, n);
+    this.meta = take((b, o, l) => new Uint32Array(b, o, l), 4, n);
+    // size and name_end share one run of 12 bytes per tile before padding.
+    this.size = new Float64Array(buf, off, n);
+    this.nameEnd = new Uint32Array(buf, off + 8 * n, n);
+    off = align8(off + 12 * n);
+    this.names = new Uint8Array(buf, off, this.header.names);
+
+    // Siblings are adjacent and parents come first, so one pass finds every range.
+    this.childStart = new Uint32Array(n);
+    this.childCount = new Uint32Array(n);
+    let top = 0;
+    for (let i = 0; i < n; i++) {
+      const p = this.parent[i];
+      if (p === NO_PARENT) top++;
+      else if (this.childCount[p]++ === 0) this.childStart[p] = i;
+    }
+    this.topCount = top;
+  }
+
+  /** Decodes a command or channel reply; null for an empty one. */
+  static decode(data: unknown): Frame | null {
+    let buf: ArrayBuffer | null = null;
+    if (data instanceof ArrayBuffer) buf = data;
+    else if (data instanceof Uint8Array) buf = data.slice().buffer;
+    else if (Array.isArray(data)) buf = new Uint8Array(data).buffer;
+    return buf && buf.byteLength > 0 ? new Frame(buf) : null;
+  }
+
+  kind(i: number): number {
+    return this.meta[i] & 0xff;
+  }
+  depth(i: number): number {
+    return (this.meta[i] >>> 8) & 0xff;
+  }
+  flags(i: number): number {
+    return (this.meta[i] >>> 16) & 0xff;
+  }
+  hasHeader(i: number): boolean {
+    return ((this.meta[i] >>> 24) & 1) === 1;
+  }
+
+  name(i: number): string {
+    const start = i === 0 ? 0 : this.nameEnd[i - 1];
+    return utf8.decode(this.names.subarray(start, this.nameEnd[i]));
+  }
+
+  /** Full path of a tile; for a Rest tile, of the folder holding its items. */
+  path(i: number): string {
+    const parts: string[] = [];
+    for (let t = this.kind(i) === Kind.Rest ? this.parent[i] : i; t !== NO_PARENT; t = this.parent[t]) {
+      parts.push(this.name(t));
+    }
+    const sep = this.header.sep;
+    let path = this.header.path;
+    for (let k = parts.length - 1; k >= 0; k--) {
+      path += (path.endsWith(sep) ? '' : sep) + parts[k];
+    }
+    return path;
+  }
+
+  /** The deepest tile containing the point, or -1. Descends one folder at a time. */
+  hit(x: number, y: number): number {
+    const r = this.rects;
+    let found = -1;
+    let start = 0;
+    let end = this.topCount;
+    for (let i = start; i < end; i++) {
+      const o = 4 * i;
+      if (x >= r[o] && y >= r[o + 1] && x < r[o] + r[o + 2] && y < r[o + 1] + r[o + 3]) {
+        found = i;
+        start = this.childStart[i];
+        end = start + this.childCount[i];
+        i = start - 1;
+      }
+    }
+    return found;
+  }
+
+  /** The folder a click on tile `i` opens: the tile itself or its nearest enclosing folder tile. */
+  folderAt(i: number): number {
+    let t = i;
+    while (t !== -1 && t !== NO_PARENT && this.kind(t) !== Kind.Dir) t = this.parent[t];
+    return t === NO_PARENT ? -1 : t;
+  }
+}
+
+export function scan(path: string, view: View, onFrame: (frame: Frame) => void): Promise<ScanSummary> {
+  const channel = new Channel<ArrayBuffer>();
+  channel.onmessage = (message) => {
+    const frame = Frame.decode(message);
+    if (frame) onFrame(frame);
+  };
+  return invoke<ScanSummary>('scan', { path, view, onFrame: channel });
+}
+
+/** A frame from the finished tree, or null while a scan runs (it arrives on the scan channel). */
+export async function layout(view: View): Promise<Frame | null> {
+  return Frame.decode(await invoke('layout', { view }));
+}
+
+export const cancelScan = () => invoke<void>('cancel_scan');
+export const pickFolder = () => invoke<string | null>('pick_folder');
+export const startupPath = () => invoke<string | null>('startup_path');
+export const places = () => invoke<string[]>('places');
