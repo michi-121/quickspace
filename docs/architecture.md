@@ -1,0 +1,342 @@
+# QuickSpace: scanning research, architecture and stack proposal
+
+Status: proposal, pending confirmation on the open questions in §5.
+
+QuickSpace is a cross-platform (Windows/macOS/Linux) desktop disk space
+analyzer combining WizTree's scan speed with SpaceSniffer's responsive
+click-to-drill-down treemap.
+
+## 1. Research summary
+
+### 1.1 How MFT scanning works on Windows
+
+**Why it's fast:** NTFS stores one fixed-size record (usually 1 KiB) per file
+and folder in a single table, the Master File Table (`$MFT`). Each record
+holds the name, the parent folder's record number and the sizes. Reading
+that table in large, mostly sequential chunks replaces millions of
+per-directory system calls. Because parents are record numbers, building
+the tree is just array indexing, with no path strings or lookups.
+
+**Steps and APIs:**
+1. **Open the volume:** `CreateFileW("\\.\C:", GENERIC_READ,
+   FILE_SHARE_READ|FILE_SHARE_WRITE, OPEN_EXISTING)`.
+   - This needs an **elevated administrator token**, because the volume
+     device only grants access to Administrators and SYSTEM.
+   - Check elevation with `GetTokenInformation(TokenElevation)`.
+2. **Get the geometry:** `DeviceIoControl(FSCTL_GET_NTFS_VOLUME_DATA)`
+   returns cluster size, record size, `MftStartLcn` and
+   `MftValidDataLength`.
+3. **Find the whole MFT:** the MFT can be fragmented.
+   - Record 0 is the MFT's own record. Decoding its `$DATA` run list gives
+     every extent.
+   - Its `$BITMAP` marks which records are in use, so unused ranges can be
+     skipped.
+4. **Bulk read:** read each extent with `ReadFile` in multi-MB chunks.
+   Reads must be sector-aligned.
+5. **Parse records in parallel:** records are fixed-size and independent,
+   so chunks can be parsed on all cores. For each record:
+   - Check the `FILE` signature and apply the **update-sequence fixups**.
+     A mismatch means a torn or corrupt record: skip it.
+   - `$FILE_NAME` (0x30): parent reference (48-bit record number + 16-bit
+     sequence number) and the name. Skip DOS-only 8.3 names. Several real
+     names on one record means hard links.
+   - `$DATA` (0x80): for resident data, the size is the value length. For
+     non-resident data, the header has the real size, the allocated size
+     and the compressed size. Named `$DATA` streams (alternate data
+     streams) also use disk space.
+   - `$ATTRIBUTE_LIST` (0x20): some attributes may live in extension
+     records, which must be merged into the base record.
+   - Ignore the sizes stored in `$FILE_NAME`; NTFS doesn't keep them
+     current.
+6. **Link and sum:**
+   - Put records in a dense array indexed by record number. The root
+     folder is record 5.
+   - Check sequence numbers: a mismatch means the parent was deleted and
+     its record reused, so the entry is an orphan.
+   - One bottom-up pass adds up the sizes.
+
+**Related APIs:**
+- **`FSCTL_ENUM_USN_DATA`** (the call Everything-style search tools use)
+  returns names and parents but **no sizes**, so it can't replace raw
+  parsing here.
+- **`FSCTL_READ_USN_JOURNAL`** reads the change journal. Save the next USN
+  before scanning and replay the journal afterward; this fixes changes
+  made during the scan and gives cheap live updates later.
+- **`FSCTL_GET_NTFS_FILE_RECORD`** fetches one record at a time, which is
+  too slow for bulk reads.
+
+**Limits and pitfalls:**
+- Works on NTFS only (not ReFS, FAT or exFAT, and not network drives), and
+  requires admin.
+- The volume is live, so a few records may be mid-write. The parser has
+  to tolerate them.
+- BitLocker is fine once the volume is unlocked.
+- WOF/CompactOS-compressed files keep their real bytes in a
+  `WofCompressedData` stream. Sum the allocated size across all streams.
+- Hard links should be counted once.
+
+### 1.2 How dua-cli and gdu get their speed without OS tricks
+
+**gdu (Go):**
+- Starts one goroutine per directory, all sharing one limit:
+  `make(chan struct{}, 2*runtime.GOMAXPROCS(0))`. That is 2x the logical
+  CPU count.
+- Lists each directory with `os.ReadDir`, then calls `Info()` (an lstat)
+  per entry.
+- Has a `--sequential` mode for spinning disks, where parallel seeks slow
+  things down.
+- README benchmark on a home directory: gdu took 4.7s cold vs `du` at
+  30.6s. With a warm cache, gdu took 0.47s.
+
+**dua-cli (Rust):** it no longer uses `jwalk`, which many write-ups still
+say it does. It now has its own traversal crate, `dua-core`:
+- **Scheduling:** a work-stealing pool built on `crossbeam-deque`. There
+  is a global queue plus one queue per thread. Idle threads sleep, and
+  each successful steal wakes one more, so threads only ramp up while
+  there's work.
+- **Linux:** reading a directory and stat-ing its entries are separate
+  small jobs, so the stats for one huge directory spread across threads.
+- **Windows:** `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`
+  returns size, allocated size, attributes and file ID for a whole buffer
+  of entries in one call. No per-file stat.
+- **macOS:** `getattrlistbulk` returns names, sizes and types in bulk. It
+  can also read APFS clone IDs so cloned files count once
+  (`--deduplicate-apfs-clones`).
+- **Memory:** about 60MB per 1M entries, with u32 indices (so at most
+  2^32-1 entries).
+
+**Techniques the fallback walker will copy:**
+
+| Technique | Why |
+|---|---|
+| One directory = one job, on a work-stealing queue | Balances deep and wide trees automatically |
+| More threads than cores (gdu uses 2x) | Workers mostly wait in syscalls, and SSDs handle many parallel requests |
+| Get metadata in bulk with the listing (Windows, macOS) | Removes one syscall per file |
+| Linux: `statx` relative to the directory's fd, run as parallel stat jobs | Avoids re-resolving full paths; stat is the bottleneck |
+| Store parent index + name, never full paths | Less memory, fewer allocations |
+| Don't follow links or cross filesystems; dedupe hard links only when link count > 1 | Correct results, no loops |
+| Sequential mode on HDDs | Parallel random seeks are slower than one sequential walk |
+
+**No MFT equivalent on macOS or Linux:** ext4, btrfs and APFS metadata can
+be read raw with root. But it's spread across B-trees, the format differs
+per filesystem, and the OS cache already makes repeat walks fast. Not
+worth building at first. The `Scanner` interface leaves room to add one
+later.
+
+## 2. Scanning architecture
+
+```
+[WebView]  Svelte UI - WebGL2 treemap - virtualized tree table
+     ^ small binary layout buffers                 |
+     |                                             v commands
+[Rust core, unelevated]
+   Session - TreeStore (qs-model) - Layout (qs-treemap)
+                 ^ entry batches <- TreeBuilder (single writer)
+   ScanOrchestrator (qs-scan): picks strategy, falls back on error
+      |- WalkScanner   every OS and filesystem, in process
+      `- MftScanner    Windows + NTFS only
+            |- in process, if the app is already elevated
+            `- else -- named pipe (user-only ACL) --> qs-mft-helper.exe (UAC prompt)
+                                                      volume handle - MFT parse - USN journal
+```
+
+### Choosing a strategy
+1. **Identify the volume:** resolve the target to its volume and read the
+   filesystem type and drive type (Windows: `GetVolumePathNameW`,
+   `GetVolumeInformationW`, `GetDriveTypeW`; Unix: `statfs` and the mount
+   table).
+2. **Windows, NTFS, local disk:**
+   - If the app is elevated, use MFT in process.
+   - If not, show "Fast scan (needs admin)" or "Standard scan", and
+     remember the choice.
+   - For a subfolder, use the walker, unless an MFT snapshot of that
+     volume is already in memory; then re-root it instantly.
+3. **Automatic fallback:** any MFT failure switches to the walker, and the
+   UI shows a badge with the reason. Failures include access denied, a
+   missing NTFS signature, too many bad records, or a cancelled UAC
+   prompt.
+4. **Everything else uses the walker:** macOS, Linux, ReFS/exFAT/FAT/
+   network drives on Windows, and non-admin scans.
+5. **Spinning disks:** if one is detected (Linux `queue/rotational`,
+   Windows `StorageDeviceSeekPenaltyProperty`), the walker drops to 1-2
+   threads.
+
+### MFT scanner
+- **Pipeline:** one reader thread does sequential extent reads -> `rayon`
+  parses chunks -> a dense array indexed by record number -> extension
+  records merged and parents linked -> converted to the shared tree ->
+  USN journal replayed.
+- **Portable parser:** it reads from any byte source. Only opening the
+  volume and the FSCTL calls are Windows-only, so the parser can be
+  unit-tested and **fuzzed on NTFS image files on any OS**. Fuzzing
+  matters because this code runs elevated and parses raw disk bytes.
+
+### Elevated helper (Windows)
+- A tiny separate exe with no webview, bundled as a Tauri sidecar and
+  started via `ShellExecuteExW` with the `runas` verb.
+- It streams compact binary records over a named pipe that only the
+  launching user can open.
+- Its commands are read-only (scan, follow journal).
+- **Why not run the whole app elevated (WizTree's approach):** the
+  webview would run as admin, which is a bigger attack surface. Windows
+  also blocks drag-and-drop from Explorer into elevated windows.
+- If the user starts the app as admin anyway, it skips the helper.
+- An elevated scan shows names of files the user normally can't open, as
+  WizTree does. This will be documented.
+
+### Parallel walker
+- **Pool:** dua-core-style work stealing, with read-directory jobs and,
+  on Linux, stat-batch jobs.
+- **Per-OS directory reader:**
+  - Windows: `GetFileInformationByHandleEx` directory info. It works on
+    handles, so long paths don't matter. Never follow junctions, and
+    never open OneDrive placeholder files, which would trigger
+    downloads.
+  - macOS: `getattrlistbulk`, plus clone IDs.
+  - Linux: `getdents64` + `statx` via `rustix`.
+- **Single writer:** workers send one batch per directory to a single
+  `TreeBuilder` thread. It appends the nodes and pushes size changes up
+  the ancestor chain once per batch, so workers never take locks.
+
+### Shared tree model (`qs-model`)
+- A flat array of ~40-byte nodes: parent, first child and next sibling as
+  u32 indices, a name offset into a string pool, flags, logical size and
+  allocated size.
+- Folders also hold totals and item counts.
+- After the scan, siblings are stored in contiguous ranges sorted by
+  size, which speeds up layout and tables.
+- On Windows, names are stored as WTF-8 so invalid UTF-16 names survive.
+- Synthetic nodes: **Free space**, **Unknown** (used space minus scanned:
+  snapshots, access-denied folders), and **NTFS metadata**.
+- Target: about 60MB per 1M entries, the same as dua.
+
+### Treemap and live updates
+- **Layout in Rust:** a squarified layout for the current view only,
+  dropping rectangles smaller than ~2-3px. The work and the data sent to
+  the UI depend on screen size, not file count.
+- **Transfer:** packed binary via `tauri::ipc::Response`.
+- **Drawing:** WebGL2 draws the rectangles with cushion shading. Labels
+  and hover hit-testing run in the frontend, so hovering never crosses
+  IPC.
+- **Drill-down:** on click, the GPU zooms the current picture right away
+  while the new layout loads, then fades it in. It feels instant even if
+  layout takes 30ms.
+- **During a walk:** layout refreshes about 10x/s, so the treemap grows
+  live like SpaceSniffer. MFT scans finish in seconds, so they only show
+  a progress bar.
+- **Phase 2:** live updates through the USN journal on NTFS, and the
+  `notify` crate elsewhere.
+
+## 3. Tech stack
+
+**Recommendation: Rust + Tauri 2, under these conditions.**
+
+**Why Rust for the engine:**
+- No garbage-collector pauses with 10M-node trees.
+- Direct access to every API above.
+- dua-core already proves this walker design in Rust.
+
+**Why Tauri 2 for the shell:**
+- The treemap is one GPU canvas, but everything around it is much faster
+  to build well in web UI: tree table, file-type breakdown, context
+  menus, admin and Full Disk Access onboarding.
+- You get installers, signing, an updater and sidecar bundling (for the
+  helper) out of the box.
+- It is far lighter than Electron.
+
+**Conditions:**
+1. Never send tree-sized data over IPC. Layout stays in Rust and only
+   screen-sized binary buffers go across.
+2. Use WebGL2, not WebGPU, because the Linux webview doesn't support
+   WebGPU.
+3. Keep the engine crates independent of the UI.
+4. Linux is the weak spot. WebKitGTK performance and stability are
+   long-standing complaints in Tauri's tracker, and Tauri has no ETA for
+   a Chromium alternative on Linux.
+
+**When to choose differently:** if Linux is a primary target, or an early
+test shows the treemap can't stay smooth on WebKitGTK, use **egui +
+wgpu**: pure Rust, one renderer on every OS, no IPC. Because of condition
+3, that swap only replaces `apps/desktop`. Skip Electron (heavy, no
+benefit), Go/Wails (garbage collection with huge trees, and the same
+webview problem) and Qt (slower to build safely, licensing).
+
+| Area | Choice |
+|---|---|
+| Engine | Rust 2024 edition, Cargo workspace, `mimalloc` |
+| OS bindings | `windows-sys`; `rustix` (Linux); `libc` (macOS `getattrlistbulk`) |
+| Parallelism | `crossbeam-deque` / `crossbeam-channel` (walker), `rayon` (MFT parse) |
+| Shell | Tauri 2 + dialog, opener, updater and log plugins; helper bundled via `externalBin` |
+| Frontend | TypeScript, Vite, Svelte 5, hand-written WebGL2 (no graphics library) |
+| Misc | `trash` (move to Recycle Bin/Trash), `notify` (phase 2) |
+| Testing | `cargo-nextest`, `proptest` (layout rules), `cargo-fuzz` (NTFS parser), `ntfs` crate to cross-check the parser, `divan` for micro-benchmarks, `hyperfine` against dua/gdu/WizTree |
+
+The MFT parser should be hand-written rather than built on the `ntfs`
+crate. That crate is designed for reading a filesystem file by file, not
+for bulk-parsing millions of records with minimal allocation. It stays
+useful as a reference in tests.
+
+## 4. Folder structure
+
+```
+quickspace/
+|-- Cargo.toml                  # workspace root: members, shared deps, release profile
+|-- rust-toolchain.toml
+|-- docs/
+|   |-- architecture.md
+|   `-- adr/                    # short decision records (Tauri vs egui, helper process, ...)
+|-- crates/
+|   |-- qs-model/               # tree arena, string pool, size totals, queries (no I/O)
+|   |-- qs-scan/
+|   |   `-- src/
+|   |       |-- select.rs       # MFT vs walker choice, fallback reasons
+|   |       |-- volume/         # fs type, mount points, SSD/HDD detection per OS
+|   |       |-- walker/         # work-stealing pool, TreeBuilder
+|   |       `-- dirread/        # windows.rs, macos.rs, linux.rs, portable.rs (std fallback)
+|   |-- qs-ntfs/
+|   |   |-- src/                # boot, record, fixup, attributes, run lists, linking
+|   |   |   `-- live/           # Windows-only: volume handle, FSCTLs, USN journal
+|   |   `-- fuzz/
+|   |-- qs-proto/               # binary protocol between app and elevated helper
+|   |-- qs-treemap/             # squarified layout, small-rect pruning, buffer format
+|   `-- qs-cli/                 # headless scanner for benchmarks and debugging
+|-- apps/
+|   |-- desktop/                # Tauri 2 app
+|   |   |-- src-tauri/          # tauri.conf.json, capabilities/, src/ (commands, session, elevation)
+|   |   |-- src/
+|   |   |   |-- lib/treemap/    # WebGL2 renderer, shaders, hit-test, zoom animation, labels
+|   |   |   |-- lib/ipc/        # typed command wrappers, binary decoders
+|   |   |   `-- lib/components/ # toolbar, breadcrumb, tree table, file-type panel
+|   |   |-- package.json
+|   |   `-- vite.config.ts
+|   `-- mft-helper/             # tiny elevated Windows exe (requireAdministrator manifest)
+|-- bench/                      # hyperfine scripts, synthetic tree generators
+|-- tests/fixtures/ntfs/        # small generated NTFS images
+`-- .github/workflows/          # Windows/macOS/Linux CI and release packaging
+```
+
+## 5. Open questions
+
+1. **UI shell:** Tauri 2 + Svelte, with a quick early test of WebGL2 plus
+   binary IPC on all three OSes? The fallback is egui + wgpu.
+2. **Elevation:** a UAC prompt only when needed, through the helper? Or
+   always require admin at launch, like WizTree?
+3. **Linux priority:** is Linux as important as Windows and macOS? That
+   decides how much the WebKitGTK risk matters.
+4. **Build order:**
+   - First, `qs-model`, the walker and `qs-cli`, benchmarked against dua
+     and gdu.
+   - Then the MFT parser and helper, benchmarked against WizTree.
+   - Then the treemap test.
+   - Then the full UI.
+
+## Sources
+
+- [dua-cli README](https://github.com/Byron/dua-cli) and its
+  `crates/dua-lib` source (`lib.rs`, `windows.rs`, `macos/mod.rs`,
+  `Cargo.toml`)
+- [gdu README](https://github.com/dundee/gdu) and
+  [pkg/analyze/parallel.go](https://github.com/dundee/gdu/blob/master/pkg/analyze/parallel.go)
+- [Tauri 2.0 release notes (IPC rewrite)](https://v2.tauri.app/blog/tauri-20/)
+- [Tauri issue #14963: Bundle Chromium renderer](https://github.com/tauri-apps/tauri/issues/14963)
+- [Tauri discussion #8524: WebKitGTK stability](https://github.com/orgs/tauri-apps/discussions/8524)
