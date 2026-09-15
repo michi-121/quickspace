@@ -110,7 +110,7 @@ say it does. It now has its own traversal crate, `dua-core`:
 | Technique | Why |
 |---|---|
 | One directory = one job, on a work-stealing queue | Balances deep and wide trees automatically |
-| More threads than cores (gdu uses 2x) | Workers mostly wait in syscalls, and SSDs handle many parallel requests |
+| More threads than cores (gdu uses 2x) | Workers mostly wait in syscalls, and SSDs handle many parallel requests. *Not borne out on Windows/NTFS with a warm cache; see benchmarks.md* |
 | Get metadata in bulk with the listing (Windows, macOS) | Removes one syscall per file |
 | Linux: `statx` relative to the directory's fd, run as parallel stat jobs | Avoids re-resolving full paths; stat is the bottleneck |
 | Store parent index + name, never full paths | Less memory, fewer allocations |
@@ -185,26 +185,37 @@ later.
   WizTree does. This will be documented.
 
 ### Parallel walker
-- **Pool:** dua-core-style work stealing, with read-directory jobs and,
-  on Linux, stat-batch jobs.
+Implemented in `qs-scan/src/walker` (benchmarks: [benchmarks.md](benchmarks.md)).
+- **Pool:** dua-core-style work stealing on `crossbeam-deque`: LIFO
+  per-thread deques, idle threads steal half of another queue, sleep on a
+  condvar. Linux stat-batch jobs are still to do.
 - **Per-OS directory reader:**
-  - Windows: `GetFileInformationByHandleEx` directory info. It works on
-    handles, so long paths don't matter. Never follow junctions, and
-    never open OneDrive placeholder files, which would trigger
-    downloads.
-  - macOS: `getattrlistbulk`, plus clone IDs.
-  - Linux: `getdents64` + `statx` via `rustix`.
-- **Single writer:** workers send one batch per directory to a single
-  `TreeBuilder` thread. It appends the nodes and pushes size changes up
-  the ancestor chain once per batch, so workers never take locks.
+  - Windows (done): `NtOpenFile` relative to the parent's handle, then
+    `NtQueryDirectoryFile(FileIdFullDirectoryInformation)` in 64 KiB
+    buffers. No per-file syscalls, and path length doesn't matter. Every
+    open passes `FILE_OPEN_REPARSE_POINT`: junctions are never followed and
+    cloud-file providers are never asked to hydrate. On NTFS, hard links
+    are counted once by file ID (the builder keeps a set of IDs).
+  - macOS: `getattrlistbulk`, plus clone IDs. Linux: `getdents64` +
+    `statx` via `rustix`. Both still to do; today both use a `std::fs`
+    baseline (one `fstatat` per entry, links counted once when nlink > 1).
+- **Single writer:** after listing a folder, a worker reserves a contiguous
+  block of node ids from an atomic counter, sends the batch to the builder,
+  and only then queues the subfolders. So the builder always sees a folder
+  before its contents and can push totals up the ancestor chain per batch;
+  workers never take locks.
+- **Threads:** measured on Windows/NTFS, throughput peaks around half the
+  logical CPU count and more threads only add kernel lock contention.
+  Default is one per logical CPU until cold-cache scaling is measured.
 
 ### Shared tree model (`qs-model`)
-- A flat array of ~40-byte nodes: parent, first child and next sibling as
-  u32 indices, a name offset into a string pool, flags, logical size and
-  allocated size.
-- Folders also hold totals and item counts.
-- After the scan, siblings are stored in contiguous ranges sorted by
-  size, which speeds up layout and tables.
+- A flat array of 40-byte nodes: parent, first child and child count as
+  u32 indices, name offset and length into a string pool, kind, flags,
+  logical size, allocated size and item count (totals for folders).
+- Children occupy one contiguous index range, assigned when the folder is
+  listed, and always come after their parent. No sibling pointers are
+  needed, and a reverse pass visits children before parents. A size-sorted
+  child order for layout is still to do.
 - On Windows, names are stored as WTF-8 so invalid UTF-16 names survive.
 - Synthetic nodes: **Free space**, **Unknown** (used space minus scanned:
   snapshots, access-denied folders), and **NTFS metadata**.
@@ -263,7 +274,7 @@ webview problem) and Qt (slower to build safely, licensing).
 
 | Area | Choice |
 |---|---|
-| Engine | Rust 2024 edition, Cargo workspace, `mimalloc` |
+| Engine | Rust 2024 edition, Cargo workspace (`mimalloc` measured and dropped: same speed, 2x peak memory) |
 | OS bindings | `windows-sys`; `rustix` (Linux); `libc` (macOS `getattrlistbulk`) |
 | Parallelism | `crossbeam-deque` / `crossbeam-channel` (walker), `rayon` (MFT parse) |
 | Shell | Tauri 2 + dialog, opener, updater and log plugins; helper bundled via `externalBin` |

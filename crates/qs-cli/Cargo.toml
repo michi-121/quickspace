@@ -1,0 +1,11 @@
+[package]
+name = "qs-cli"
+description = "QuickSpace headless scanner for benchmarks and debugging"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+qs-model.workspace = true
+qs-scan.workspace = true

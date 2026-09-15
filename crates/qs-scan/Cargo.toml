@@ -1,0 +1,22 @@
+[package]
+name = "qs-scan"
+description = "QuickSpace scanners: parallel directory walker (MFT scanner to follow)"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+qs-model.workspace = true
+crossbeam-channel.workspace = true
+crossbeam-deque.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
+    "Wdk_Storage_FileSystem",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }
