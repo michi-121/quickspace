@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/qs-model",
+    "crates/qs-ntfs",
     "crates/qs-scan",
     "crates/qs-treemap",
     "crates/qs-view",
@@ -16,6 +17,7 @@ publish = false
 
 [workspace.dependencies]
 qs-model = { path = "crates/qs-model" }
+qs-ntfs = { path = "crates/qs-ntfs" }
 qs-scan = { path = "crates/qs-scan" }
 qs-treemap = { path = "crates/qs-treemap" }
 qs-view = { path = "crates/qs-view" }

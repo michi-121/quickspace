@@ -9,11 +9,23 @@ export interface View {
   height: number;
 }
 
+/** Which scanner ran: the NTFS MFT reader or the folder walker, and why. */
+export interface ScanEngine {
+  method: 'mft' | 'walk';
+  /** Why the walker ran instead of the MFT (`qs_scan::Fallback::code`); null if the MFT was never an option. */
+  fallback: 'disabled' | 'folder' | 'not_local' | 'not_ntfs' | 'not_elevated' | 'failed' | null;
+  /** The same, as a sentence. */
+  reason: string | null;
+}
+
 export interface ScanProgress {
   files: number;
   dirs: number;
   unreadable: number;
   elapsed_ms: number;
+  /** 0 to 1 while reading an MFT, whose tree only appears at the end; absent while walking. */
+  fraction?: number;
+  engine: ScanEngine;
 }
 
 export interface ScanSummary extends ScanProgress {

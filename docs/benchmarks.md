@@ -68,4 +68,17 @@ Memory for 3.96M nodes:
 
 - A true cold-cache scan and its thread scaling. This needs a reboot, or an
   elevated `RAMMap -Et` to empty the standby list first.
-- The MFT scanner, once built, on the same volume.
+- **The MFT scanner on the same volume.** It is built (`qs-ntfs`) but has
+  not been run against a live volume yet: that needs an elevated shell,
+  which the session it was written in didn't have. To measure and
+  cross-check it, in an **administrator** terminal:
+
+  ```sh
+  cargo run --release -p qs-cli -- C:\ --mft -n 0     # MFT
+  cargo run --release -p qs-cli -- C:\ --walk -n 0    # same volume, walked
+  ```
+
+  The MFT totals should come out *higher*: it sees the NTFS metafiles
+  (`$MFT`, `$LogFile`, `$Extend\$UsnJrnl`, ...) and every folder, including
+  those an unelevated walk can't open. Compare the file and folder counts,
+  the totals, and `dua`/WizTree on the same volume.

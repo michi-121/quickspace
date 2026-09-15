@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import * as ipc from './lib/ipc';
-  import { FLAG_SCANNING, type Frame, type ScanProgress, type ScanSummary } from './lib/ipc';
+  import { FLAG_SCANNING, type Frame, type ScanEngine, type ScanProgress, type ScanSummary } from './lib/ipc';
   import { bytes, count, millis } from './lib/format';
   import Treemap from './lib/treemap/Treemap.svelte';
 
@@ -22,6 +22,8 @@
   let navigatedAt = 0;
 
   let crumbs = $derived(frame?.header.crumbs ?? []);
+  /** The scanner running or last run; a walk can take over from a failed MFT scan mid-way. */
+  let engine = $derived((scanning ? progress?.engine : summary?.engine) ?? null);
   /** The folder on screen isn't fully scanned yet, so its totals will still grow. */
   let partial = $derived(frame !== null && (frame.header.flags & FLAG_SCANNING) !== 0);
 
@@ -106,6 +108,31 @@
     if (picked) startScan(picked);
   }
 
+  const FALLBACK_TAG: Partial<Record<NonNullable<ScanEngine['fallback']>, string>> = {
+    not_elevated: 'not admin',
+    not_ntfs: 'not NTFS',
+    not_local: 'not a local drive',
+    failed: 'MFT failed',
+  };
+
+  function engineLabel(e: ScanEngine): string {
+    if (e.method === 'mft') return 'Fast scan · MFT';
+    const tag = e.fallback && FALLBACK_TAG[e.fallback];
+    return tag ? `Standard scan · ${tag}` : 'Standard scan';
+  }
+
+  function engineTitle(e: ScanEngine): string {
+    if (e.method === 'mft') {
+      return "Read straight from the drive's NTFS Master File Table, which needs administrator rights.";
+    }
+    const walked = 'Folders were listed one by one.';
+    if (!e.reason) return walked;
+    const reason = e.reason[0].toUpperCase() + e.reason.slice(1);
+    const hint =
+      e.fallback === 'not_elevated' ? ' Run QuickSpace as administrator for fast scans of whole NTFS drives.' : '';
+    return `${reason}. ${walked}${hint}`;
+  }
+
   function keydown(e: KeyboardEvent) {
     const typing = e.target instanceof HTMLInputElement;
     if ((e.key === 'Backspace' && !typing) || (e.altKey && e.key === 'ArrowLeft')) {
@@ -151,7 +178,10 @@
     {#if !frame || frame.count === 0}
       <div class="empty">
         {#if scanning && (!frame || partial)}
-          <p>Scanning {frame?.header.path ?? path}…</p>
+          <p>
+            Scanning {frame?.header.path ?? path}…
+            {#if progress?.fraction !== undefined}{Math.floor(progress.fraction * 100)}%{/if}
+          </p>
         {:else if frame}
           <p>Nothing in this folder takes up disk space.</p>
         {:else}
@@ -169,8 +199,23 @@
   </section>
 
   <footer>
+    {#if engine}
+      <span
+        class="engine"
+        class:fast={engine.method === 'mft'}
+        class:warn={engine.fallback === 'failed'}
+        title={engineTitle(engine)}>{engineLabel(engine)}</span
+      >
+    {/if}
     <span class:error={message && message !== 'Scan stopped.'}>
-      {#if scanning && progress}
+      {#if scanning && progress?.fraction !== undefined}
+        {#if progress.fraction < 1}
+          Reading the MFT · {Math.floor(progress.fraction * 100)}% · {count(progress.files)} files · {count(progress.dirs)}
+          folders · {(progress.elapsed_ms / 1000).toFixed(1)} s
+        {:else}
+          Building the folder tree…
+        {/if}
+      {:else if scanning && progress}
         Scanning · {count(progress.files)} files · {count(progress.dirs)} folders · {(progress.elapsed_ms / 1000).toFixed(1)} s
       {:else if summary}
         {count(summary.files)} files and {count(summary.dirs)} folders in {(summary.elapsed_ms / 1000).toFixed(1)} s
@@ -321,6 +366,20 @@
   }
   .perf {
     margin-left: auto;
+  }
+  .engine {
+    padding: 0 7px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    cursor: help;
+  }
+  .engine.fast {
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+  .engine.warn {
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 45%, transparent);
   }
   .error {
     color: var(--danger);

@@ -6,6 +6,9 @@
 //!
 //! - `scan` streams a frame of the partial tree about 10 times a second, so
 //!   the treemap grows while the walk runs, and resolves when it's done.
+//!   A whole NTFS drive is read from its MFT instead when the app runs as
+//!   administrator; frames and the result say which scanner ran and why
+//!   ([`EngineInfo`]), and the footer shows it.
 //! - `layout` answers from the finished tree: drilling into a folder, going
 //!   back up and resizing are a layout of an in-memory subtree, no disk I/O.
 
@@ -17,7 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use qs_model::{Kind, NodeId, ROOT, Tree};
-use qs_scan::{ScanOptions, ScanStats};
+use qs_scan::{Engine, Method, ScanOptions, ScanStats};
 use qs_view::View;
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeResponseBody, Response};
@@ -59,6 +62,42 @@ impl From<ViewArg> for View {
     }
 }
 
+/// Which scanner ran, for the footer's indicator.
+#[derive(Serialize)]
+struct EngineInfo {
+    /// `"mft"` or `"walk"`.
+    method: &'static str,
+    /// Why the walker ran instead of the MFT: a [`qs_scan::Fallback::code`].
+    fallback: Option<&'static str>,
+    /// The same, as a sentence.
+    reason: Option<String>,
+}
+
+impl From<&Engine> for EngineInfo {
+    fn from(engine: &Engine) -> EngineInfo {
+        EngineInfo {
+            method: match engine.method {
+                Method::Mft => "mft",
+                Method::Walk => "walk",
+            },
+            fallback: engine.fallback.as_ref().map(|f| f.code()),
+            reason: engine.fallback.as_ref().map(|f| f.to_string()),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct Progress {
+    files: u64,
+    dirs: u64,
+    unreadable: u64,
+    elapsed_ms: f64,
+    /// 0 to 1 while reading an MFT; absent while walking.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fraction: Option<f32>,
+    engine: EngineInfo,
+}
+
 #[derive(Serialize)]
 struct Summary {
     files: u64,
@@ -67,6 +106,7 @@ struct Summary {
     elapsed_ms: f64,
     nodes: usize,
     tree_bytes: usize,
+    engine: EngineInfo,
 }
 
 /// Falls back to the root for folders that don't exist in `tree` (a view
@@ -83,14 +123,16 @@ fn checked(tree: &Tree, view: View) -> View {
     }
 }
 
-fn progress_json(stats: &ScanStats) -> String {
-    format!(
-        "\"scan\":{{\"files\":{},\"dirs\":{},\"unreadable\":{},\"elapsed_ms\":{:.1}}}",
-        stats.files,
-        stats.dirs,
-        stats.unreadable_dirs,
-        stats.elapsed.as_secs_f64() * 1e3
-    )
+fn progress_json(stats: &ScanStats, engine: &Engine) -> String {
+    let progress = Progress {
+        files: stats.files,
+        dirs: stats.dirs,
+        unreadable: stats.unreadable_dirs,
+        elapsed_ms: stats.elapsed.as_secs_f64() * 1e3,
+        fraction: stats.fraction,
+        engine: engine.into(),
+    };
+    format!("\"scan\":{}", serde_json::to_string(&progress).unwrap())
 }
 
 /// Scans `path`, sending a frame of `view` over `on_frame` at every progress
@@ -125,9 +167,9 @@ async fn scan(
         ..Default::default()
     };
     let result = tauri::async_runtime::spawn_blocking(move || {
-        qs_scan::scan(Path::new(&path), &options, |tree, stats| {
+        qs_scan::scan(Path::new(&path), &options, |tree, stats, engine| {
             let view = checked(tree, *shared_view.lock().unwrap());
-            let frame = qs_view::frame(tree, view, &progress_json(stats));
+            let frame = qs_view::frame(tree, view, &progress_json(stats, engine));
             // Fails only if the webview is gone.
             let _ = on_frame.send(InvokeResponseBody::Raw(frame));
         })
@@ -153,6 +195,7 @@ async fn scan(
         elapsed_ms: scan.stats.elapsed.as_secs_f64() * 1e3,
         nodes: scan.tree.len(),
         tree_bytes: scan.tree.heap_bytes(),
+        engine: (&scan.engine).into(),
     };
     inner.tree = Some(Arc::new(scan.tree));
     Ok(summary)

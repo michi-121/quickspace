@@ -195,8 +195,10 @@ impl Tree {
                 kind: e.kind,
                 flags: e.flags,
             };
-            size += e.size;
-            alloc += e.alloc;
+            // Saturating: sizes may come from raw disk bytes (the MFT
+            // scanner), where corruption could otherwise overflow a total.
+            size = size.saturating_add(e.size);
+            alloc = alloc.saturating_add(e.alloc);
         }
         let d = &mut self.nodes[dir as usize];
         d.first_child = first;
@@ -205,8 +207,8 @@ impl Tree {
         let mut id = dir;
         loop {
             let n = &mut self.nodes[id as usize];
-            n.size += size;
-            n.alloc += alloc;
+            n.size = n.size.saturating_add(size);
+            n.alloc = n.alloc.saturating_add(alloc);
             n.items += count;
             if id == ROOT {
                 break;
@@ -376,9 +378,83 @@ impl Tree {
     }
 }
 
+/// Appends UTF-16 code units (a Windows or NTFS name) as WTF-8: UTF-8 that
+/// also allows unpaired surrogates, matching the bytes of
+/// `OsStr::as_encoded_bytes` on Windows.
+pub fn push_wtf8(units: impl IntoIterator<Item = u16>, out: &mut Vec<u8>) {
+    let mut units = units.into_iter().peekable();
+    out.reserve(units.size_hint().0);
+    while let Some(unit) = units.next() {
+        let unit = unit as u32;
+        if unit < 0x80 {
+            out.push(unit as u8);
+            continue;
+        }
+        let c = match (unit, units.peek()) {
+            (0xD800..0xDC00, Some(&low @ 0xDC00..0xE000)) => {
+                units.next();
+                0x10000 + ((unit - 0xD800) << 10 | (low as u32 - 0xDC00))
+            }
+            _ => unit,
+        };
+        match c {
+            0x80..0x800 => out.extend_from_slice(&[0xC0 | (c >> 6) as u8, 0x80 | (c & 0x3F) as u8]),
+            0x800..0x10000 => out.extend_from_slice(&[
+                0xE0 | (c >> 12) as u8,
+                0x80 | ((c >> 6) & 0x3F) as u8,
+                0x80 | (c & 0x3F) as u8,
+            ]),
+            _ => out.extend_from_slice(&[
+                0xF0 | (c >> 18) as u8,
+                0x80 | ((c >> 12) & 0x3F) as u8,
+                0x80 | ((c >> 6) & 0x3F) as u8,
+                0x80 | (c & 0x3F) as u8,
+            ]),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const WTF8_CASES: &[&[u16]] = &[
+        &[],
+        &[b'a' as u16, b'.' as u16, b'x' as u16],
+        &[0xE9, 0x4E2D, 0xFFFF],                     // é, 中, max BMP
+        &[0xD83D, 0xDE00],                           // 😀 (surrogate pair)
+        &[0xD83D],                                   // lone high surrogate
+        &[0xDE00, b'z' as u16],                      // lone low surrogate
+        &[0xD83D, 0xD83D, 0xDE00],                   // unpaired high, then a pair
+        &[0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xE000], // encoding length boundaries
+    ];
+
+    #[test]
+    fn wtf8_is_utf8_for_valid_utf16() {
+        for &wide in WTF8_CASES {
+            if let Ok(s) = String::from_utf16(wide) {
+                let mut ours = Vec::new();
+                push_wtf8(wide.iter().copied(), &mut ours);
+                assert_eq!(ours, s.as_bytes(), "input {wide:x?}");
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wtf8_matches_std() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+        for &wide in WTF8_CASES {
+            let mut ours = Vec::new();
+            push_wtf8(wide.iter().copied(), &mut ours);
+            assert_eq!(
+                ours,
+                OsString::from_wide(wide).as_encoded_bytes(),
+                "input {wide:x?}"
+            );
+        }
+    }
 
     fn entries(names: &[(&str, Kind, u64)]) -> (Vec<NewEntry>, Vec<u8>) {
         let mut buf = Vec::new();

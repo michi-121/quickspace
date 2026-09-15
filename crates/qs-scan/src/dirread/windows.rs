@@ -272,7 +272,7 @@ impl Reader {
             false => (record.EndOfFile as u64, record.AllocationSize as u64),
         };
         let name_start = out.names.len();
-        push_wtf8(name, &mut out.names);
+        qs_model::push_wtf8(name.iter().copied(), &mut out.names);
         let index = out.push(name_start, kind, 0, size, alloc);
         let id = record.FileId as u64;
         if kind == Kind::File && self.dedupe_by_id && id != 0 && id != u64::MAX {
@@ -289,70 +289,4 @@ impl Reader {
 fn nt_error(status: NTSTATUS) -> io::Error {
     // SAFETY: pure status-code translation.
     io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
-}
-
-/// Encodes UTF-16 as WTF-8 (UTF-8 that also allows unpaired surrogates),
-/// matching the bytes of `OsStr::as_encoded_bytes` on Windows.
-fn push_wtf8(wide: &[u16], out: &mut Vec<u8>) {
-    out.reserve(wide.len());
-    let mut i = 0;
-    while i < wide.len() {
-        let unit = wide[i] as u32;
-        i += 1;
-        if unit < 0x80 {
-            out.push(unit as u8);
-            continue;
-        }
-        let c = match (unit, wide.get(i)) {
-            (0xD800..0xDC00, Some(&low @ 0xDC00..0xE000)) => {
-                i += 1;
-                0x10000 + ((unit - 0xD800) << 10 | (low as u32 - 0xDC00))
-            }
-            _ => unit,
-        };
-        match c {
-            0x80..0x800 => out.extend_from_slice(&[0xC0 | (c >> 6) as u8, 0x80 | (c & 0x3F) as u8]),
-            0x800..0x10000 => out.extend_from_slice(&[
-                0xE0 | (c >> 12) as u8,
-                0x80 | ((c >> 6) & 0x3F) as u8,
-                0x80 | (c & 0x3F) as u8,
-            ]),
-            _ => out.extend_from_slice(&[
-                0xF0 | (c >> 18) as u8,
-                0x80 | ((c >> 12) & 0x3F) as u8,
-                0x80 | ((c >> 6) & 0x3F) as u8,
-                0x80 | (c & 0x3F) as u8,
-            ]),
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::push_wtf8;
-    use std::ffi::OsString;
-    use std::os::windows::ffi::OsStringExt;
-
-    #[test]
-    fn wtf8_matches_std() {
-        let cases: &[&[u16]] = &[
-            &[],
-            &[b'a' as u16, b'.' as u16, b'x' as u16],
-            &[0xE9, 0x4E2D, 0xFFFF],                     // é, 中, max BMP
-            &[0xD83D, 0xDE00],                           // 😀 (surrogate pair)
-            &[0xD83D],                                   // lone high surrogate
-            &[0xDE00, b'z' as u16],                      // lone low surrogate
-            &[0xD83D, 0xD83D, 0xDE00],                   // unpaired high, then a pair
-            &[0x7F, 0x80, 0x7FF, 0x800, 0xD7FF, 0xE000], // encoding length boundaries
-        ];
-        for &wide in cases {
-            let mut ours = Vec::new();
-            push_wtf8(wide, &mut ours);
-            assert_eq!(
-                ours,
-                OsString::from_wide(wide).as_encoded_bytes(),
-                "input {wide:x?}"
-            );
-        }
-    }
 }

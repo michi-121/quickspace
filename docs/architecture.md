@@ -1,6 +1,8 @@
 # QuickSpace: scanning research, architecture and stack proposal
 
 Status: proposal, pending confirmation on the open questions in §5.
+Implemented so far: the shared tree, the walker, the treemap layout and view,
+the desktop app, and the MFT scanner (`qs-ntfs`, in process; no helper yet).
 
 QuickSpace is a cross-platform (Windows/macOS/Linux) desktop disk space
 analyzer combining WizTree's scan speed with SpaceSniffer's responsive
@@ -146,15 +148,19 @@ later.
    `GetVolumeInformationW`, `GetDriveTypeW`; Unix: `statfs` and the mount
    table).
 2. **Windows, NTFS, local disk:**
-   - If the app is elevated, use MFT in process.
-   - If not, show "Fast scan (needs admin)" or "Standard scan", and
-     remember the choice.
+   - If the app is elevated, use MFT in process (built).
+   - If not, today it simply walks and the footer says "not admin"; the
+     offer to relaunch elevated comes with the helper below.
    - For a subfolder, use the walker, unless an MFT snapshot of that
      volume is already in memory; then re-root it instantly.
-3. **Automatic fallback:** any MFT failure switches to the walker, and the
-   UI shows a badge with the reason. Failures include access denied, a
-   missing NTFS signature, too many bad records, or a cancelled UAC
-   prompt.
+3. **Automatic fallback (built):** any MFT failure switches to the walker,
+   and the UI shows a badge with the reason. Failures include access denied,
+   a missing NTFS signature, too many bad records, or a cancelled UAC
+   prompt. `qs_scan::select` runs the checks in the order that gives the
+   most useful reason (volume root, local disk, NTFS, elevated), and every
+   progress report carries the `Engine` that produced it, so the badge is
+   right mid-scan too. `qs-scan`'s `mft` feature (on by default) compiles
+   the whole path in or out.
 4. **Everything else uses the walker:** macOS, Linux, ReFS/exFAT/FAT/
    network drives on Windows, and non-admin scans.
 5. **Spinning disks:** if one is detected (Linux `queue/rotational`,
@@ -162,14 +168,33 @@ later.
    threads.
 
 ### MFT scanner
-- **Pipeline:** one reader thread does sequential extent reads -> `rayon`
-  parses chunks -> a dense array indexed by record number -> extension
-  records merged and parents linked -> converted to the shared tree ->
-  USN journal replayed.
-- **Portable parser:** it reads from any byte source. Only opening the
-  volume and the FSCTL calls are Windows-only, so the parser can be
-  unit-tested and **fuzzed on NTFS image files on any OS**. Fuzzing
-  matters because this code runs elevated and parses raw disk bytes.
+Implemented in `qs-ntfs`, in process; the helper below is still to do, so an
+MFT scan needs the whole app to run elevated.
+- **Pipeline (built):** one reader thread does sequential extent reads in
+  4 MiB chunks -> parser threads (plain `std::thread`, not `rayon`: the
+  reader is the bottleneck, so at most 8 help) apply fixups and keep names,
+  sizes and flags -> the calling thread merges chunks into a dense array
+  indexed by record number, reporting progress 10x/s -> extension records
+  are merged into their base records -> names are grouped by parent with a
+  counting sort -> one breadth-first pass from record 5 builds the shared
+  tree, so each folder's children land in one contiguous range, as the
+  model requires. Buffers are recycled and bounded, so memory doesn't
+  depend on MFT size.
+- **Sizes:** the unnamed `$DATA` stream gives the logical size; the
+  clusters of every `$DATA` stream (named ones included, so WOF/CompactOS
+  and alternate data streams count) give the size on disk, taking the
+  compressed/sparse field where present. Resident data uses no clusters.
+  `$BadClus`'s volume-spanning `$Bad` stream is ignored. Hard links count
+  once; a name whose parent is gone or reused is dropped as an orphan.
+- **Portable parser (built):** it reads from any byte source. Only opening
+  the volume and the FSCTL call are Windows-only, so the parser is tested
+  on an `mkntfs` image on any OS, cross-checked against 7-Zip's reading of
+  the same image, plus hand-built records for hard links, extension
+  records, junctions, orphans and torn records, and a corruption loop.
+  A `cargo-fuzz` target is still to add: this code runs elevated on raw
+  disk bytes.
+- **Still to do:** skipping unused record ranges via `$MFT:$BITMAP`, and
+  replaying the USN journal for changes made during the scan.
 
 ### Elevated helper (Windows)
 - A tiny separate exe with no webview, bundled as a Tauri sidecar and
@@ -320,14 +345,14 @@ quickspace/
 |   |-- qs-model/               # tree arena, string pool, size totals, queries (no I/O)
 |   |-- qs-scan/
 |   |   `-- src/
-|   |       |-- select.rs       # MFT vs walker choice, fallback reasons
+|   |       |-- select.rs       # MFT vs walker choice, fallback reasons (built)
 |   |       |-- volume/         # fs type, mount points, SSD/HDD detection per OS
 |   |       |-- walker/         # work-stealing pool, TreeBuilder
 |   |       `-- dirread/        # windows.rs, macos.rs, linux.rs, portable.rs (std fallback)
 |   |-- qs-ntfs/
-|   |   |-- src/                # boot, record, fixup, attributes, run lists, linking
-|   |   |   `-- live/           # Windows-only: volume handle, FSCTLs, USN journal
-|   |   `-- fuzz/
+|   |   |-- src/                # record (fixups, attributes), mft (geometry, run lists), link
+|   |   |   `-- live.rs         # Windows-only: volume handle, FSCTL (USN journal to come)
+|   |   `-- tests/fixtures/     # a small mkntfs image (fuzz/ to come)
 |   |-- qs-proto/               # binary protocol between app and elevated helper
 |   |-- qs-treemap/             # squarified layout (sizes in, rectangles out)
 |   |-- qs-view/                # nested layout of one folder, pruning, binary frame format

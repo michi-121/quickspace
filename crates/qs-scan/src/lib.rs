@@ -1,9 +1,14 @@
 //! Filesystem scanners that produce a [`qs_model::Tree`].
 //!
-//! Only the cross-platform parallel walker exists so far. The NTFS MFT
-//! scanner (docs/architecture.md §2) will sit beside it behind a flag.
+//! [`scan`] picks one ([`select`]): on Windows it reads the NTFS Master File
+//! Table (`qs-ntfs`) when the target is a whole NTFS volume and the process
+//! is elevated; everywhere else, and whenever that isn't possible or fails,
+//! it runs the parallel directory [`walker`].
 
 mod dirread;
+pub mod select;
+mod volume;
 pub mod walker;
 
-pub use walker::{Scan, ScanOptions, ScanStats, default_threads, scan};
+pub use select::{Engine, Fallback, Method, Strategy, scan};
+pub use walker::{Scan, ScanOptions, ScanStats, default_threads};

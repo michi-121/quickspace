@@ -1,10 +1,16 @@
 [package]
 name = "qs-scan"
-description = "QuickSpace scanners: parallel directory walker (MFT scanner to follow)"
+description = "QuickSpace scanners: NTFS MFT reader on Windows, parallel directory walker everywhere"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[features]
+default = ["mft"]
+# Read the NTFS Master File Table directly on Windows, when the process is
+# elevated and the target is a whole NTFS volume. Without it, always walk.
+mft = ["dep:qs-ntfs"]
 
 [dependencies]
 qs-model.workspace = true
@@ -12,6 +18,7 @@ crossbeam-channel.workspace = true
 crossbeam-deque.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+qs-ntfs = { workspace = true, optional = true }
 windows-sys = { workspace = true, features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
@@ -19,4 +26,6 @@ windows-sys = { workspace = true, features = [
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Threading",
+    "Win32_System_WindowsProgramming",
 ] }

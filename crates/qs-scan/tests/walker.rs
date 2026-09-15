@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use qs_model::{FLAG_SCANNING, Kind, ROOT, Tree};
-use qs_scan::{ScanOptions, scan};
+use qs_scan::ScanOptions;
+use qs_scan::walker::scan;
 
 struct TempDir(PathBuf);
 
@@ -170,6 +171,7 @@ fn a_cancelled_scan_stops_and_reports_interrupted() {
     let options = ScanOptions {
         threads: 4,
         cancel: Some(Arc::new(AtomicBool::new(true))),
+        ..Default::default()
     };
     let err = scan(&dir.0, &options, |_, _| {}).err().unwrap();
     assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);

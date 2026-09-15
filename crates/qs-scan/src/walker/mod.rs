@@ -33,6 +33,7 @@ use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
 use qs_model::{FLAG_HARDLINK_DUP, FLAG_READ_ERROR, FLAG_SCANNING, Kind, NodeId, ROOT, Tree};
 
 use crate::dirread::{self, Child, Ctx, Dir, FileKey, Listing, Reader};
+use crate::select::{Engine, Strategy};
 use pool::Pool;
 
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
@@ -44,6 +45,8 @@ pub struct ScanOptions {
     /// Set from any thread to stop the scan: folders not yet listed are
     /// skipped, and [`scan`] returns [`io::ErrorKind::Interrupted`] soon after.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Which scanner [`crate::scan`] may use. The walker itself ignores it.
+    pub strategy: Strategy,
 }
 
 impl Default for ScanOptions {
@@ -51,6 +54,7 @@ impl Default for ScanOptions {
         ScanOptions {
             threads: default_threads(),
             cancel: None,
+            strategy: Strategy::Auto,
         }
     }
 }
@@ -71,11 +75,15 @@ pub struct ScanStats {
     /// Folders that couldn't be opened or fully listed (e.g. access denied).
     pub unreadable_dirs: u64,
     pub elapsed: Duration,
+    /// Share of the work done, 0 to 1, for scanners that can know it (the
+    /// MFT reader: records read). The walker can't: None.
+    pub fraction: Option<f32>,
 }
 
 pub struct Scan {
     pub tree: Tree,
     pub stats: ScanStats,
+    pub engine: Engine,
 }
 
 /// Scans the folder at `path`. `progress` is called on this thread about
@@ -144,7 +152,11 @@ pub fn scan(
     debug_assert!(unfinished.is_empty() && tree.node(ROOT).flags() & FLAG_SCANNING == 0);
     tree.shrink_to_fit();
     stats.elapsed = start.elapsed();
-    Ok(Scan { tree, stats })
+    Ok(Scan {
+        tree,
+        stats,
+        engine: Engine::WALK,
+    })
 }
 
 struct Job {

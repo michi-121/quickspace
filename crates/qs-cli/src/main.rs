@@ -7,16 +7,20 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use qs_model::{FLAG_READ_ERROR, Kind, Node, ROOT, Tree};
-use qs_scan::{ScanOptions, default_threads, scan};
+use qs_scan::{Method, ScanOptions, Strategy, default_threads, scan};
 use qs_view::View;
 
 const USAGE: &str = "\
 Usage: qs-cli <PATH> [options]
 
-Scans PATH and prints the largest folders and files.
+Scans PATH and prints the largest folders and files. A whole NTFS drive
+(e.g. C:\\) is read from its MFT when run as administrator; everything else
+is scanned by walking folders.
 
 Options:
   -t, --threads <N>  Worker threads [default: logical CPUs]
+      --walk         Always walk folders, never read the MFT
+      --mft          Only read the MFT; fail instead of walking
   -n, --top <N>      Rows per list [default: 20]; 0 prints only the summary
   -a, --apparent     Rank by logical size instead of size on disk
       --errors       List the folders that couldn't be read
@@ -27,6 +31,7 @@ Options:
 struct Args {
     path: PathBuf,
     threads: usize,
+    strategy: Strategy,
     top: usize,
     apparent: bool,
     errors: bool,
@@ -36,6 +41,7 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut path = None;
     let mut threads = default_threads();
+    let mut strategy = Strategy::Auto;
     let mut top = 20;
     let mut apparent = false;
     let mut errors = false;
@@ -53,6 +59,8 @@ fn parse_args() -> Result<Args, String> {
             Some("-h" | "--help") => return Err(String::new()),
             Some("-t" | "--threads") => threads = number("--threads")?.max(1),
             Some("-n" | "--top") => top = number("--top")?,
+            Some("--walk") => strategy = Strategy::Walk,
+            Some("--mft") => strategy = Strategy::Mft,
             Some("-a" | "--apparent") => apparent = true,
             Some("--errors") => errors = true,
             Some("--layout") => {
@@ -77,6 +85,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(Args {
         path,
         threads,
+        strategy,
         top,
         apparent,
         errors,
@@ -100,17 +109,23 @@ fn main() -> ExitCode {
     let live = std::io::stderr().is_terminal();
     let options = ScanOptions {
         threads: args.threads,
+        strategy: args.strategy,
         ..Default::default()
     };
-    let result = scan(&args.path, &options, |_, stats| {
-        if live {
-            eprint!(
-                "\r  scanning: {} files, {} folders, {:.1} s",
-                group(stats.files),
-                group(stats.dirs),
-                stats.elapsed.as_secs_f64()
-            );
+    let result = scan(&args.path, &options, |_, stats, _| {
+        if !live {
+            return;
         }
+        let what = match stats.fraction {
+            Some(done) => format!("reading the MFT: {:.0}%", done * 100.0),
+            None => "scanning".into(),
+        };
+        eprint!(
+            "\r  {what}: {} files, {} folders, {:.1} s",
+            group(stats.files),
+            group(stats.dirs),
+            stats.elapsed.as_secs_f64()
+        );
     });
     if live {
         eprint!("\r{:72}\r", "");
@@ -125,12 +140,18 @@ fn main() -> ExitCode {
     let (tree, stats) = (&scan.tree, &scan.stats);
     let root = tree.node(ROOT);
 
+    let how = match scan.engine.method {
+        Method::Mft => "by reading the MFT".to_string(),
+        Method::Walk => format!("by walking folders with {} threads", options.threads),
+    };
     println!(
-        "Scanned {} in {:.3} s with {} threads",
+        "Scanned {} in {:.3} s {how}",
         tree.path_lossy(ROOT),
-        stats.elapsed.as_secs_f64(),
-        options.threads
+        stats.elapsed.as_secs_f64()
     );
+    if let Some(reason) = &scan.engine.fallback {
+        println!("  (MFT not used: {reason})");
+    }
     println!(
         "  {} files, {} folders, {} unreadable folders",
         group(stats.files),
