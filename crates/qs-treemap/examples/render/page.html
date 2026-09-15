@@ -1,0 +1,127 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>qs-treemap preview</title>
+<style>
+  body { margin: 0; padding: 24px; background: #e9e7e3; color: #222; font: 13px/1.45 system-ui, sans-serif; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  .lede { margin: 0 0 20px; color: #555; max-width: 80ch; }
+  section { background: #fff; border-radius: 8px; padding: 14px 16px 16px; margin-bottom: 16px; box-shadow: 0 1px 2px #0002; }
+  h2 { font-size: 14px; margin: 0; }
+  section p { margin: 2px 0 12px; color: #666; max-width: 90ch; }
+  .views { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-start; }
+  figure { margin: 0; }
+  canvas { display: block; background: #f4f4f4; outline: 1px solid #0004; }
+  figcaption { margin-top: 4px; color: #666; font-size: 12px; font-variant-numeric: tabular-nums; }
+  #tip { position: fixed; z-index: 1; pointer-events: none; background: #222e; color: #fff; padding: 6px 8px; border-radius: 4px; font-size: 12px; line-height: 1.5; white-space: pre; }
+</style>
+<h1>Squarified treemap preview</h1>
+<p class="lede">Every rectangle below was computed by <code>qs_treemap::squarify</code> and is drawn
+as-is. Colour is size rank: blue is the largest, red the smallest, so the largest items should sit in
+the top-left corner, getting smaller from there. Hover a tile for its size, share and aspect ratio.</p>
+<main id="cases"></main>
+<div id="tip" hidden></div>
+<script>
+// nodes: [name, size, parent (-1 for the root), has children]
+// tiles: [node, depth, hue 0..1, x, y, w, h], parents before their children
+const CASES = /*CASES*/[];
+
+const tip = document.getElementById('tip');
+const fmt = n => n.toLocaleString('en-US');
+
+function el(tag, text) {
+  const e = document.createElement(tag);
+  if (text) e.textContent = text;
+  return e;
+}
+
+function paint(canvas, c, v, hover) {
+  const dpr = window.devicePixelRatio || 1;
+  canvas.width = Math.round(v.w * dpr);
+  canvas.height = Math.round(v.h * dpr);
+  canvas.style.width = v.w + 'px';
+  canvas.style.height = v.h + 'px';
+  const g = canvas.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.font = '11px system-ui, sans-serif';
+  g.textBaseline = 'top';
+  for (const [node, depth, hue, x, y, w, h] of v.tiles) {
+    const [name, , , folder] = c.nodes[node];
+    g.fillStyle = `hsl(${215 - 205 * hue} 65% ${folder ? 40 + 8 * depth : 70}%)`;
+    g.fillRect(x, y, w, h);
+    g.lineWidth = 1 / dpr;
+    g.strokeStyle = '#0008';
+    g.strokeRect(x, y, w, h);
+    if (!folder && w > 20 && h > 15 && g.measureText(name).width + 6 <= w) {
+      g.fillStyle = '#000b';
+      g.fillText(name, x + 3, y + 3);
+    }
+  }
+  if (hover >= 0) {
+    const [, , , x, y, w, h] = v.tiles[hover];
+    g.lineWidth = 2;
+    g.strokeStyle = '#000';
+    g.strokeRect(x + 1, y + 1, Math.max(w - 2, 0), Math.max(h - 2, 0));
+  }
+}
+
+function tileAt(v, px, py) {
+  // Children follow their parent, so the last hit is the deepest.
+  for (let i = v.tiles.length - 1; i >= 0; i--) {
+    const [, , , x, y, w, h] = v.tiles[i];
+    if (px >= x && px < x + w && py >= y && py < y + h) return i;
+  }
+  return -1;
+}
+
+function describe(c, v, i) {
+  const [node, , , x, y, w, h] = v.tiles[i];
+  const [, size, parent] = c.nodes[node];
+  const path = [];
+  for (let n = node; n > 0; n = c.nodes[n][2]) path.unshift(c.nodes[n][0]);
+  const pct = part => (100 * size / part).toFixed(part === size ? 0 : 2) + '%';
+  const lines = [
+    path.join(' / '),
+    `size ${fmt(size)}  ·  ${pct(c.nodes[0][1])} of total` +
+      (parent > 0 ? `, ${pct(c.nodes[parent][1])} of parent` : ''),
+    `x ${x.toFixed(1)}  y ${y.toFixed(1)}  ·  ${w.toFixed(1)} × ${h.toFixed(1)} px  ·  aspect ${(Math.max(w, h) / Math.min(w, h)).toFixed(2)}`,
+  ];
+  return lines.join('\n');
+}
+
+for (const c of CASES) {
+  const section = el('section');
+  const views = el('div');
+  views.className = 'views';
+  section.append(el('h2', c.title), el('p', c.note), views);
+  for (const v of c.views) {
+    const canvas = el('canvas');
+    const stats = v.leaves
+      ? `${fmt(v.leaves)} tiles  ·  worst aspect ${v.worst === null ? '∞' : v.worst.toFixed(2)}  ·  area-weighted mean ${v.mean === null ? '∞' : v.mean.toFixed(2)}`
+      : 'no tiles';
+    const figure = el('figure');
+    figure.append(canvas, el('figcaption', `${v.w} × ${v.h}  ·  ${stats}`));
+    views.append(figure);
+
+    let hover = -1;
+    paint(canvas, c, v, hover);
+    canvas.addEventListener('mousemove', e => {
+      const r = canvas.getBoundingClientRect();
+      const hit = tileAt(v, e.clientX - r.left, e.clientY - r.top);
+      if (hit !== hover) {
+        hover = hit;
+        paint(canvas, c, v, hover);
+        if (hit >= 0) tip.textContent = describe(c, v, hit);
+      }
+      tip.hidden = hit < 0;
+      tip.style.left = Math.min(e.clientX + 14, window.innerWidth - tip.offsetWidth - 8) + 'px';
+      tip.style.top = e.clientY + 16 + 'px';
+    });
+    canvas.addEventListener('mouseleave', () => {
+      hover = -1;
+      tip.hidden = true;
+      paint(canvas, c, v, hover);
+    });
+  }
+  document.getElementById('cases').append(section);
+}
+</script>

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/qs-model", "crates/qs-scan", "crates/qs-cli"]
+members = ["crates/qs-model", "crates/qs-scan", "crates/qs-treemap", "crates/qs-cli"]
 
 [workspace.package]
 edition = "2024"
@@ -10,6 +10,7 @@ publish = false
 [workspace.dependencies]
 qs-model = { path = "crates/qs-model" }
 qs-scan = { path = "crates/qs-scan" }
+qs-treemap = { path = "crates/qs-treemap" }
 crossbeam-channel = "0.5.15"
 crossbeam-deque = "0.8.6"
 windows-sys = "0.61.2"

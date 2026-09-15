@@ -18,6 +18,8 @@ Implemented so far:
 - `crates/qs-model`: the flat in-memory tree.
 - `crates/qs-scan`: the parallel walker. Windows uses a fast path through
   the NT directory APIs; Linux and macOS use a `std::fs` baseline.
+- `crates/qs-treemap`: the squarified treemap layout (sizes in, rectangles
+  out; no file system or UI code).
 - `crates/qs-cli`: a headless test harness.
 
 Not started: the MFT scanner and the UI. Scan timings are in
@@ -27,4 +29,5 @@ Not started: the MFT scanner and the UI. Scan timings are in
 cargo test --workspace
 cargo run --release -p qs-cli -- C:\ --top 20      # or any folder
 cargo run --release -p qs-cli -- --help
+cargo run -p qs-treemap --example render -- --open   # treemap layout preview page
 ```

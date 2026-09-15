@@ -224,7 +224,8 @@ Implemented in `qs-scan/src/walker` (benchmarks: [benchmarks.md](benchmarks.md))
 ### Treemap and live updates
 - **Layout in Rust:** a squarified layout for the current view only,
   dropping rectangles smaller than ~2-3px. The work and the data sent to
-  the UI depend on screen size, not file count.
+  the UI depend on screen size, not file count. The layout itself is in
+  `qs-treemap`; pruning and the buffer format are still to do.
 - **Transfer:** packed binary via `tauri::ipc::Response`.
 - **Drawing:** WebGL2 draws the rectangles with cushion shading. Labels
   and hover hit-testing run in the frontend, so hovering never crosses
