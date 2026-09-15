@@ -12,12 +12,15 @@
 //! Step 4's order means the builder always receives a folder's listing before
 //! any listing inside it, so it can add totals up the ancestor chain as each
 //! batch arrives and the tree is consistent at every progress report. The
+//! same order lets it track which folders are finished: each queued
+//! subdirectory is sent with [`FLAG_SCANNING`], and the builder clears it
+//! bottom-up once a folder's listing and all its subdirectories are in. The
 //! builder (the calling thread) is the only writer; workers share nothing but
 //! the queues, the id counter and the channel.
 
 mod pool;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::io;
 use std::path::Path;
@@ -27,7 +30,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
-use qs_model::{FLAG_HARDLINK_DUP, FLAG_READ_ERROR, Kind, NodeId, ROOT, Tree};
+use qs_model::{FLAG_HARDLINK_DUP, FLAG_READ_ERROR, FLAG_SCANNING, Kind, NodeId, ROOT, Tree};
 
 use crate::dirread::{self, Child, Ctx, Dir, FileKey, Listing, Reader};
 use pool::Pool;
@@ -77,7 +80,8 @@ pub struct Scan {
 
 /// Scans the folder at `path`. `progress` is called on this thread about
 /// 10 times a second with the partial tree, whose totals are already
-/// consistent for everything listed so far.
+/// consistent for everything listed so far; folders that may still grow
+/// carry [`FLAG_SCANNING`].
 pub fn scan(
     path: &Path,
     options: &ScanOptions,
@@ -133,9 +137,11 @@ pub fn scan(
     let Builder {
         mut tree,
         mut stats,
+        unfinished,
         ..
     } = builder;
     debug_assert_eq!(tree.len() as u64, next_id.load(Ordering::SeqCst));
+    debug_assert!(unfinished.is_empty() && tree.node(ROOT).flags() & FLAG_SCANNING == 0);
     tree.shrink_to_fit();
     stats.elapsed = start.elapsed();
     Ok(Scan { tree, stats })
@@ -181,6 +187,9 @@ impl<'a> Walker<'a> {
                 .is_err(),
             Err(_) => true,
         };
+        for &(index, _) in &self.subdirs {
+            self.listing.entries[index as usize].flags |= FLAG_SCANNING;
+        }
         let count = self.listing.entries.len() as u64;
         let first = self.next_id.fetch_add(count, Ordering::Relaxed);
         assert!(
@@ -211,6 +220,8 @@ struct Builder {
     stats: ScanStats,
     /// On NTFS this holds every file's ID (millions), so it uses a cheap hash.
     seen_links: HashSet<FileKey, BuildHasherDefault<KeyHasher>>,
+    /// Listed folders that still have unfinished subdirectories, and how many.
+    unfinished: HashMap<NodeId, u32, BuildHasherDefault<KeyHasher>>,
 }
 
 /// FxHash-style multiply-rotate hash. File IDs and inodes are not attacker-chosen.
@@ -220,6 +231,11 @@ struct KeyHasher(u64);
 impl Hasher for KeyHasher {
     fn write(&mut self, bytes: &[u8]) {
         bytes.iter().for_each(|&b| self.write_u64(b as u64));
+    }
+
+    #[inline]
+    fn write_u32(&mut self, n: u32) {
+        self.write_u64(n as u64);
     }
 
     #[inline]
@@ -237,10 +253,13 @@ impl Builder {
     fn new(path: &Path) -> Builder {
         // Absolute and separator-normalized, so "." or "C:/x" display usefully.
         let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        let mut tree = Tree::new(path.as_os_str().as_encoded_bytes());
+        tree.set_flags(ROOT, FLAG_SCANNING);
         Builder {
-            tree: Tree::new(path.as_os_str().as_encoded_bytes()),
+            tree,
             stats: ScanStats::default(),
             seen_links: HashSet::default(),
+            unfinished: HashMap::default(),
         }
     }
 
@@ -279,7 +298,11 @@ impl Builder {
                 e.flags |= FLAG_HARDLINK_DUP;
             }
         }
-        let dirs = entries.iter().filter(|e| e.kind == Kind::Dir).count() as u64;
+        let (mut dirs, mut queued) = (0u64, 0u32);
+        for e in entries.iter() {
+            dirs += (e.kind == Kind::Dir) as u64;
+            queued += (e.flags & FLAG_SCANNING != 0) as u32;
+        }
         self.stats.dirs += dirs;
         self.stats.files += entries.len() as u64 - dirs;
         self.tree
@@ -288,5 +311,84 @@ impl Builder {
             self.tree.set_flags(batch.dir, FLAG_READ_ERROR);
             self.stats.unreadable_dirs += 1;
         }
+        if queued > 0 {
+            self.unfinished.insert(batch.dir, queued);
+        } else {
+            self.finish(batch.dir);
+        }
+    }
+
+    /// Clears [`FLAG_SCANNING`] from `dir`, then from each ancestor whose
+    /// last unfinished subdirectory that was.
+    fn finish(&mut self, mut dir: NodeId) {
+        loop {
+            self.tree.clear_flags(dir, FLAG_SCANNING);
+            let Some(parent) = self.tree.parent(dir) else {
+                return;
+            };
+            let left = self
+                .unfinished
+                .get_mut(&parent)
+                .expect("a folder's listing arrives before its subdirectories'");
+            *left -= 1;
+            if *left > 0 {
+                return;
+            }
+            self.unfinished.remove(&parent);
+            dir = parent;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A listing of (name, is_dir) entries, with every folder queued the way
+    /// `Walker::visit` queues them.
+    fn batch(dir: NodeId, first: NodeId, entries: &[(&str, bool)]) -> Batch {
+        let mut listing = Listing::default();
+        for &(name, is_dir) in entries {
+            let start = listing.names.len();
+            listing.names.extend_from_slice(name.as_bytes());
+            match is_dir {
+                true => listing.push(start, Kind::Dir, FLAG_SCANNING, 0, 0),
+                false => listing.push(start, Kind::File, 0, 100, 4096),
+            };
+        }
+        Batch {
+            dir,
+            first,
+            listing,
+            incomplete: false,
+        }
+    }
+
+    #[test]
+    fn folders_finish_bottom_up_once_their_whole_subtree_is_in() {
+        let scanning = |b: &Builder| {
+            (0..b.tree.len() as NodeId)
+                .filter(|&id| b.tree.node(id).flags() & FLAG_SCANNING != 0)
+                .collect::<Vec<_>>()
+        };
+        // root/{a/{a1/{x}, y}, b/, z}
+        let mut b = Builder::new(Path::new("root"));
+        assert_eq!(scanning(&b), [ROOT]);
+        b.apply(batch(ROOT, 1, &[("a", true), ("b", true), ("z", false)]));
+        assert_eq!(scanning(&b), [ROOT, 1, 2]);
+        b.apply(batch(1, 4, &[("a1", true), ("y", false)]));
+        assert_eq!(scanning(&b), [ROOT, 1, 2, 4]);
+        b.apply(batch(2, 6, &[]));
+        assert_eq!(
+            scanning(&b),
+            [ROOT, 1, 4],
+            "an empty folder is done at once"
+        );
+        b.tree.validate().unwrap();
+        b.apply(batch(4, 6, &[("x", false)]));
+        assert_eq!(scanning(&b), [], "a1 finishes a, which finishes the root");
+        assert!(b.unfinished.is_empty());
+        b.tree.validate().unwrap();
+        assert_eq!(b.tree.node(ROOT).alloc(), 3 * 4096);
     }
 }

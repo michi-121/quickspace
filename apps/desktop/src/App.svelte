@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import * as ipc from './lib/ipc';
-  import type { Frame, ScanProgress, ScanSummary } from './lib/ipc';
+  import { FLAG_SCANNING, type Frame, type ScanProgress, type ScanSummary } from './lib/ipc';
   import { bytes, count, millis } from './lib/format';
   import Treemap from './lib/treemap/Treemap.svelte';
 
@@ -22,6 +22,8 @@
   let navigatedAt = 0;
 
   let crumbs = $derived(frame?.header.crumbs ?? []);
+  /** The folder on screen isn't fully scanned yet, so its totals will still grow. */
+  let partial = $derived(frame !== null && (frame.header.flags & FLAG_SCANNING) !== 0);
 
   onMount(async () => {
     places = await ipc.places();
@@ -140,16 +142,18 @@
       <button class="crumb" disabled={i === crumbs.length - 1} onclick={() => navigate(node)}>{name}</button>
     {/each}
     {#if frame}
-      <span class="total">{bytes(frame.header.size)} · {count(frame.header.items)} items</span>
+      <span class="total">{bytes(frame.header.size)} · {count(frame.header.items)} items{partial ? ' so far' : ''}</span>
     {/if}
   </nav>
 
   <section class="map">
     <Treemap {frame} onopen={navigate} onup={up} onresize={resized} onpaint={painted} />
-    {#if !frame}
+    {#if !frame || frame.count === 0}
       <div class="empty">
-        {#if scanning}
-          <p>Scanning {path}…</p>
+        {#if scanning && (!frame || partial)}
+          <p>Scanning {frame?.header.path ?? path}…</p>
+        {:else if frame}
+          <p>Nothing in this folder takes up disk space.</p>
         {:else}
           <h1>Choose a folder to scan</h1>
           <p>Click a folder in the treemap to open it; Backspace or the breadcrumbs go back up.</p>

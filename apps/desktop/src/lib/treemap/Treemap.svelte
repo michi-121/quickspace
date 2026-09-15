@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { FLAG_READ_ERROR, type Frame, Kind } from '../ipc';
+  import { FLAG_READ_ERROR, FLAG_SCANNING, type Frame, Kind } from '../ipc';
   import { bytes, count } from '../format';
-  import { Renderer } from './renderer';
+  import { Renderer, STRIPE_SPEED } from './renderer';
 
   interface Props {
     frame: Frame | null;
@@ -27,6 +27,8 @@
   let height = 0;
   let dpr = 1;
   let uploaded: Frame | null = null;
+  let timer = 0;
+  const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   let pointer = $state<{ x: number; y: number } | null>(null);
   let hover = $derived(frame && pointer ? hitAt(frame, pointer.x, pointer.y) : -1);
@@ -49,20 +51,41 @@
       onresize(width, height);
     });
     observer.observe(host);
-    return () => observer.disconnect();
+    return () => {
+      observer.disconnect();
+      clearTimeout(timer);
+    };
   });
 
   $effect(() => paint(frame));
 
   function paint(f: Frame | null) {
     if (!renderer || !width) return;
-    if (f && f !== uploaded) {
+    if (f !== uploaded) {
       renderer.setFrame(f);
       uploaded = f;
     }
-    renderer.draw(width, height, dpr);
+    draw();
     paintLabels(f);
     if (f) requestAnimationFrame(() => onpaint?.(f));
+  }
+
+  /**
+   * Draws the tiles. While the folder is still being scanned, draws again once
+   * its stripes have drifted a device pixel, rather than at the display's rate.
+   */
+  function draw() {
+    renderer!.draw(width, height, dpr, still ? 0 : performance.now());
+    if (!still && !timer && uploaded && uploaded.header.flags & FLAG_SCANNING) {
+      timer = setTimeout(
+        () =>
+          requestAnimationFrame(() => {
+            timer = 0;
+            draw();
+          }),
+        1000 / (STRIPE_SPEED * dpr),
+      );
+    }
   }
 
   function scaleOf(f: Frame) {
@@ -130,6 +153,9 @@
     if (kind === Kind.Dir) lines.push(`Folder · ${count(f.items[i])} items`);
     if (kind === Kind.Rest) lines.push(`${count(f.items[i])} items too small to draw one by one`);
     if (kind === Kind.Link) lines.push('Link or junction, not followed');
+    if (f.flags(i) & FLAG_SCANNING) {
+      lines.push(kind === Kind.Rest ? 'Some are still being scanned' : 'Still being scanned; size so far');
+    }
     if (f.flags(i) & FLAG_READ_ERROR) lines.push("Some contents couldn't be read; size is a lower bound");
     return {
       name: kind === Kind.Rest ? `${count(f.items[i])} smaller items` : f.name(i),

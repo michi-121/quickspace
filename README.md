@@ -26,7 +26,9 @@ Implemented so far:
 - `apps/desktop`: the Tauri 2 + Svelte 5 app. Scan a folder, watch the
   treemap grow live, click folders to drill in (a layout of the in-memory
   subtree, no rescan), breadcrumbs and Backspace to go back up, hover for
-  name, path and size. Verified on Windows so far.
+  name, path and size. While a scan runs, folders not yet finished are
+  striped and their totals read "so far", and colours stay put as sizes
+  change. Verified on Windows so far.
 
 Not started: the MFT scanner. Scan timings are in
 [docs/benchmarks.md](docs/benchmarks.md).

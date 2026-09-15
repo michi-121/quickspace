@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use qs_model::{Kind, ROOT, Tree};
+use qs_model::{FLAG_SCANNING, Kind, ROOT, Tree};
 use qs_scan::{ScanOptions, scan};
 
 struct TempDir(PathBuf);
@@ -112,6 +112,14 @@ fn matches_reference_walk_at_every_thread_count() {
         )
         .unwrap();
         result.tree.validate().unwrap();
+        assert!(
+            result
+                .tree
+                .nodes()
+                .iter()
+                .all(|n| n.flags() & FLAG_SCANNING == 0),
+            "a finished tree has no folder left scanning"
+        );
         assert_eq!(result.stats.files as usize, files, "threads={threads}");
         assert_eq!(result.stats.unreadable_dirs, 0);
         assert_eq!(flatten(&result.tree), expected, "threads={threads}");

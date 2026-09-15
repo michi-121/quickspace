@@ -248,6 +248,13 @@ Implemented in `qs-scan/src/walker` (benchmarks: [benchmarks.md](benchmarks.md))
   SpaceSniffer. Clicks during a walk retarget the next report (up to
   ~100 ms). The finished tree then serves clicks directly. MFT scans finish
   in seconds, so they may only need a progress bar.
+  - The builder marks folders whose subtree isn't finished
+    (`FLAG_SCANNING`, cleared bottom-up as the last subfolder's listing
+    arrives). Frames carry it, and the UI draws those folders with drifting
+    stripes and labels totals "so far".
+  - Sizes, and so tile order, change every frame, so branch hues are kept
+    per node rather than by rank. A branch that grows into the largest few
+    with a hue close to a bigger branch's is recoloured once.
 - **Phase 2:** live updates through the USN journal on NTFS, and the
   `notify` crate elsewhere.
 

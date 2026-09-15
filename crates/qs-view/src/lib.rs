@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::time::Instant;
 
-use qs_model::{Kind, NodeId, ROOT, Tree};
+use qs_model::{FLAG_SCANNING, Kind, NodeId, ROOT, Tree};
 use qs_treemap::{Rect, squarify};
 
 /// Gap between a folder tile's edges and its contents.
@@ -63,7 +63,8 @@ pub struct Tile {
     pub kind: TileKind,
     /// 0 for the view folder's direct children.
     pub depth: u8,
-    /// [`qs_model`] `FLAG_*` bits.
+    /// [`qs_model`] `FLAG_*` bits. A Rest tile has [`FLAG_SCANNING`] if any
+    /// folder it merges does.
     pub flags: u8,
     /// The folder's contents are laid out below a name strip.
     pub header: bool,
@@ -102,9 +103,11 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64) -> Vec<Tile>
         // Children smaller than this would get under MIN_AREA pixels.
         let cutoff = d.alloc() as f64 * MIN_AREA / bounds.area();
         items.clear();
-        let (mut rest_size, mut rest_count, mut rest_last) = (0u64, 0u32, ROOT);
+        let (mut rest_size, mut rest_count, mut rest_last, mut rest_flags) =
+            (0u64, 0u32, ROOT, 0u8);
         for c in d.children() {
-            let size = tree.node(c).alloc();
+            let n = tree.node(c);
+            let size = n.alloc();
             if size == 0 {
                 continue;
             }
@@ -112,6 +115,7 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64) -> Vec<Tile>
                 rest_size += size;
                 rest_count += 1;
                 rest_last = c;
+                rest_flags |= n.flags() & FLAG_SCANNING;
             } else {
                 items.push((size, Some(c)));
             }
@@ -134,7 +138,7 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64) -> Vec<Tile>
                 node: dir,
                 kind: TileKind::Rest,
                 depth,
-                flags: 0,
+                flags: rest_flags,
                 header: false,
                 size,
                 items: rest_count,
@@ -203,7 +207,7 @@ pub const MAGIC: [u8; 4] = *b"QSV1";
 ///
 /// Every field after `json_len` starts on a multiple of 8 bytes; the gaps are
 /// zeros. The header is an object with `folder`, `width`, `height`, `tiles`
-/// (n), `names` (bytes), `layout_us`, `size` and `items` of the folder,
+/// (n), `names` (bytes), `layout_us`, `size`, `items` and `flags` of the folder,
 /// `path` (its full path), `sep` (the path separator) and `crumbs`
 /// (`[node, name]` pairs from the scan root down to the folder), followed by
 /// the members in `extra`, which must be empty or valid JSON members
@@ -224,15 +228,15 @@ pub fn encode(tree: &Tree, view: View, tiles: &[Tile], layout_us: u64, extra: &s
     json_num(&mut header, view.width);
     header.push_str(",\"height\":");
     json_num(&mut header, view.height);
-    let (size, items) = if known {
+    let (size, items, flags) = if known {
         let n = tree.node(view.folder);
-        (n.alloc(), n.items())
+        (n.alloc(), n.items(), n.flags())
     } else {
-        (0, 0)
+        (0, 0, 0)
     };
     let _ = write!(
         header,
-        ",\"tiles\":{},\"names\":{},\"layout_us\":{layout_us},\"size\":{size},\"items\":{items},\"sep\":",
+        ",\"tiles\":{},\"names\":{},\"layout_us\":{layout_us},\"size\":{size},\"items\":{items},\"flags\":{flags},\"sep\":",
         tiles.len(),
         names.len()
     );
@@ -506,6 +510,40 @@ mod tests {
         let tiles = layout(&tree, ROOT, 100.0, 100.0);
         assert!(tiles.iter().all(|t| t.kind == TileKind::File), "{tiles:?}");
         assert_eq!(tiles.len(), 2);
+    }
+
+    #[test]
+    fn folders_still_scanning_are_marked_even_when_merged() {
+        let mut tree = build(vec![
+            file("huge.iso", 1 << 40),
+            dir("a", vec![file("x", 4096)]),
+            dir("b", vec![file("y", 4096)]),
+        ]);
+        let b = find(&tree, &["b"]);
+        tree.set_flags(ROOT, FLAG_SCANNING);
+        tree.set_flags(b, FLAG_SCANNING);
+        tree.validate().unwrap();
+        let view = View {
+            folder: ROOT,
+            width: 100.0,
+            height: 100.0,
+        };
+
+        let tiles = layout(&tree, ROOT, view.width, view.height);
+        assert_eq!(tiles.len(), 2, "{tiles:?}");
+        let rest = tiles.iter().find(|t| t.kind == TileKind::Rest).unwrap();
+        assert_eq!(rest.flags & FLAG_SCANNING, FLAG_SCANNING);
+        let huge = tiles.iter().find(|t| t.kind == TileKind::File).unwrap();
+        assert_eq!(huge.flags, 0);
+        let bytes = frame(&tree, view, "");
+        assert!(split_header(&bytes).0.contains(r#""flags":8,"#));
+
+        tree.clear_flags(b, FLAG_SCANNING);
+        tree.clear_flags(ROOT, FLAG_SCANNING);
+        let tiles = layout(&tree, ROOT, view.width, view.height);
+        assert!(tiles.iter().all(|t| t.flags == 0), "{tiles:?}");
+        let bytes = frame(&tree, view, "");
+        assert!(split_header(&bytes).0.contains(r#""flags":0,"#));
     }
 
     #[test]

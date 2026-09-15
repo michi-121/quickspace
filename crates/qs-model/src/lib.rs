@@ -10,7 +10,9 @@
 //! - every child has a larger index than its parent;
 //! - a folder's `size`, `alloc` and `items` always equal the sum over the
 //!   children attached so far (plus its own size, which is 0 on NTFS), so
-//!   totals are correct at any moment during a scan, not just at the end.
+//!   totals are correct at any moment during a scan, not just at the end;
+//! - while a scan runs, [`FLAG_SCANNING`] marks the folders whose totals may
+//!   still grow, and a folder without it has no descendant with it.
 
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -37,6 +39,9 @@ pub const FLAG_READ_ERROR: u8 = 1 << 0;
 pub const FLAG_HARDLINK_DUP: u8 = 1 << 1;
 /// A folder on a different filesystem than the root; not descended into.
 pub const FLAG_OTHER_FS: u8 = 1 << 2;
+/// The scan hasn't finished this folder's subtree yet: its totals so far are
+/// a lower bound. Never set on a finished scan's tree.
+pub const FLAG_SCANNING: u8 = 1 << 3;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -214,6 +219,10 @@ impl Tree {
         self.nodes[id as usize].flags |= flags;
     }
 
+    pub fn clear_flags(&mut self, id: NodeId, flags: u8) {
+        self.nodes[id as usize].flags &= !flags;
+    }
+
     /// Releases growth slack once the scan is complete.
     pub fn shrink_to_fit(&mut self) {
         self.nodes.shrink_to_fit();
@@ -322,6 +331,15 @@ impl Tree {
             if id != ROOT && n.parent >= id {
                 return Err(format!("node {id}: parent {} is not before it", n.parent));
             }
+            if id != ROOT
+                && n.flags & FLAG_SCANNING != 0
+                && self.nodes[n.parent as usize].flags & FLAG_SCANNING == 0
+            {
+                return Err(format!(
+                    "node {id}: still scanning but its parent {} is finished",
+                    n.parent
+                ));
+            }
             if n.child_count == 0 {
                 continue;
             }
@@ -428,6 +446,18 @@ mod tests {
         let all = t.top_n(100, |_, _| true, Node::size);
         assert_eq!(all.len(), t.len());
         assert_eq!(all[0], ROOT);
+    }
+
+    #[test]
+    fn validate_catches_a_scanning_folder_under_a_finished_one() {
+        let mut t = sample();
+        t.set_flags(4, FLAG_SCANNING);
+        assert!(t.validate().is_err());
+        t.set_flags(1, FLAG_SCANNING);
+        t.set_flags(ROOT, FLAG_SCANNING);
+        t.validate().unwrap();
+        t.clear_flags(1, FLAG_SCANNING);
+        assert!(t.validate().is_err());
     }
 
     #[test]

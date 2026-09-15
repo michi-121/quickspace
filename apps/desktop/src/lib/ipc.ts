@@ -31,6 +31,8 @@ export interface FrameHeader {
   /** Size on disk of the folder. */
   size: number;
   items: number;
+  /** `FLAG_*` bits of the folder. */
+  flags: number;
   sep: string;
   path: string;
   /** [node, name] from the scan root down to the folder. */
@@ -42,6 +44,8 @@ export interface FrameHeader {
 export const Kind = { File: 0, Dir: 1, Link: 2, Other: 3, Rest: 4 } as const;
 export const NO_PARENT = 0xffff_ffff;
 export const FLAG_READ_ERROR = 1;
+/** Still being scanned: the size so far is a lower bound. Rest tiles: some merged folder is. */
+export const FLAG_SCANNING = 8;
 
 const MAGIC = 0x3156_5351; // "QSV1" little-endian
 const utf8 = new TextDecoder();
