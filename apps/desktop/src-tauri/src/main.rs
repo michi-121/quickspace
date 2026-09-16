@@ -60,6 +60,7 @@ struct ViewArg {
     folder: NodeId,
     width: f64,
     height: f64,
+    max_depth: Option<u8>,
 }
 
 impl From<ViewArg> for View {
@@ -68,6 +69,7 @@ impl From<ViewArg> for View {
             folder: v.folder,
             width: v.width,
             height: v.height,
+            max_depth: v.max_depth,
         }
     }
 }

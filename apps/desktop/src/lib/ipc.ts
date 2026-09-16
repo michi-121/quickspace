@@ -7,6 +7,7 @@ export interface View {
   folder: number;
   width: number;
   height: number;
+  max_depth?: number;
 }
 
 /** Which scanner ran: the NTFS MFT reader or the folder walker, and why. */

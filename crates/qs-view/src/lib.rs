@@ -88,7 +88,7 @@ pub fn content_rect(r: Rect) -> (Rect, bool) {
 /// Lays out the contents of `folder`, nested, in a `width` by `height`
 /// viewport. Tiles come parents first (breadth first), and within one
 /// folder largest first. An unknown folder or an empty viewport gives no tiles.
-pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64) -> Vec<Tile> {
+pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64, max_depth: Option<u8>) -> Vec<Tile> {
     let mut tiles = Vec::new();
     if folder as usize >= tree.len() {
         return tiles;
@@ -156,10 +156,12 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64) -> Vec<Tile>
                 tile.items = if n.kind() == Kind::Dir { n.items() } else { 0 };
                 if n.kind() == Kind::Dir && !n.children().is_empty() {
                     let (inner, header) = content_rect(t.rect);
-                    if inner.w >= MIN_NEST && inner.h >= MIN_NEST {
+                    let next_depth = depth.saturating_add(1);
+                    let over_depth = max_depth.is_some_and(|m| next_depth > m);
+                    if inner.w >= MIN_NEST && inner.h >= MIN_NEST && !over_depth {
                         tile.header = header;
                         let index = tiles.len() as u32;
-                        queue.push_back((index, c, inner, depth.saturating_add(1)));
+                        queue.push_back((index, c, inner, next_depth));
                     }
                 }
             }
@@ -175,12 +177,13 @@ pub struct View {
     pub folder: NodeId,
     pub width: f64,
     pub height: f64,
+    pub max_depth: Option<u8>,
 }
 
 /// Lays out `view` and encodes it with [`encode`], timing the layout.
 pub fn frame(tree: &Tree, view: View, extra: &str) -> Vec<u8> {
     let start = Instant::now();
-    let tiles = layout(tree, view.folder, view.width, view.height);
+    let tiles = layout(tree, view.folder, view.width, view.height, view.max_depth);
     let micros = start.elapsed().as_micros() as u64;
     encode(tree, view, &tiles, micros, extra)
 }
@@ -424,7 +427,7 @@ mod tests {
     #[test]
     fn direct_children_fill_the_viewport_in_proportion() {
         let tree = sample();
-        let tiles = layout(&tree, ROOT, 600.0, 400.0);
+        let tiles = layout(&tree, ROOT, 600.0, 400.0, None);
         let top: Vec<&Tile> = tiles.iter().filter(|t| t.parent == NO_PARENT).collect();
         assert_eq!(top.len(), 3);
         let total = tree.node(ROOT).alloc() as f64;
@@ -440,7 +443,7 @@ mod tests {
     #[test]
     fn nested_tiles_sit_inside_their_folder_and_siblings_are_adjacent() {
         let tree = sample();
-        let tiles = layout(&tree, ROOT, 900.0, 700.0);
+        let tiles = layout(&tree, ROOT, 900.0, 700.0, None);
         assert!(tiles.iter().any(|t| t.depth == 2), "expected 3 levels");
         let mut seen_parents = Vec::new();
         for (i, t) in tiles.iter().enumerate() {
@@ -474,7 +477,7 @@ mod tests {
     fn a_subfolder_layout_only_contains_that_subtree() {
         let tree = sample();
         let big = find(&tree, &["big"]);
-        let tiles = layout(&tree, big, 400.0, 300.0);
+        let tiles = layout(&tree, big, 400.0, 300.0, None);
         assert_eq!(tiles.len(), 4, "a, z, and a's x and y");
         for t in &tiles {
             let mut id = t.node;
@@ -497,7 +500,7 @@ mod tests {
         let tree = build(vec![dir("cache", kids)]);
         let cache = find(&tree, &["cache"]);
 
-        let tiles = layout(&tree, cache, 1920.0, 1080.0);
+        let tiles = layout(&tree, cache, 1920.0, 1080.0, None);
         assert_eq!(tiles.len(), 2, "{tiles:?}");
         let rest = tiles.iter().find(|t| t.kind == TileKind::Rest).unwrap();
         assert_eq!(
@@ -507,7 +510,7 @@ mod tests {
 
         // A single small child keeps its own tile.
         let tree = build(vec![file("big", 1 << 40), file("small", 1)]);
-        let tiles = layout(&tree, ROOT, 100.0, 100.0);
+        let tiles = layout(&tree, ROOT, 100.0, 100.0, None);
         assert!(tiles.iter().all(|t| t.kind == TileKind::File), "{tiles:?}");
         assert_eq!(tiles.len(), 2);
     }
@@ -527,9 +530,10 @@ mod tests {
             folder: ROOT,
             width: 100.0,
             height: 100.0,
+            max_depth: None,
         };
 
-        let tiles = layout(&tree, ROOT, view.width, view.height);
+        let tiles = layout(&tree, ROOT, view.width, view.height, view.max_depth);
         assert_eq!(tiles.len(), 2, "{tiles:?}");
         let rest = tiles.iter().find(|t| t.kind == TileKind::Rest).unwrap();
         assert_eq!(rest.flags & FLAG_SCANNING, FLAG_SCANNING);
@@ -540,7 +544,7 @@ mod tests {
 
         tree.clear_flags(b, FLAG_SCANNING);
         tree.clear_flags(ROOT, FLAG_SCANNING);
-        let tiles = layout(&tree, ROOT, view.width, view.height);
+        let tiles = layout(&tree, ROOT, view.width, view.height, view.max_depth);
         assert!(tiles.iter().all(|t| t.flags == 0), "{tiles:?}");
         let bytes = frame(&tree, view, "");
         assert!(split_header(&bytes).0.contains(r#""flags":0,"#));
@@ -556,11 +560,12 @@ mod tests {
             (tree.len() as u32, 100.0, 100.0),
             (find(&tree, &["notes.txt"]), 100.0, 100.0),
         ] {
-            assert!(layout(&tree, folder, w, h).is_empty(), "{folder} {w}x{h}");
+            assert!(layout(&tree, folder, w, h, None).is_empty(), "{folder} {w}x{h}");
             let view = View {
                 folder,
                 width: w,
                 height: h,
+                max_depth: None,
             };
             let bytes = frame(&tree, view, "");
             let (header, _) = split_header(&bytes);
@@ -586,8 +591,9 @@ mod tests {
             folder: ROOT,
             width: 800.0,
             height: 500.0,
+            max_depth: None,
         };
-        let tiles = layout(&tree, view.folder, view.width, view.height);
+        let tiles = layout(&tree, view.folder, view.width, view.height, view.max_depth);
         let bytes = encode(&tree, view, &tiles, 42, "\"scan\":{\"done\":true}");
         assert_eq!(bytes.len() % 8, 0);
 

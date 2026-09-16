@@ -31,6 +31,7 @@
   let timing = $state.raw<{ layoutMs: number; totalMs: number } | null>(null);
 
   let map = $state.raw<Treemap | null>(null);
+  let maxDepth = $state<number>(3);
   let view: ipc.View = { folder: 0, width: 0, height: 0 };
   let scanToken = 0;
   let inflight = false;
@@ -60,7 +61,7 @@
     [scanning, message, progress, summary, frame, timing] = [true, '', null, null, null, null];
     view = { ...view, folder: 0 };
     try {
-      const result = await ipc.scan(target, view, (f) => {
+      const result = await ipc.scan(target, { ...view, max_depth: maxDepth }, (f) => {
         if (token === scanToken && scanning) {
           frame = f;
           progress = f.header.scan ?? progress;
@@ -86,7 +87,7 @@
     }
     inflight = true;
     try {
-      const f = await ipc.layout({ ...view });
+      const f = await ipc.layout({ ...view, max_depth: maxDepth });
       if (f && !scanning) frame = f;
     } catch {
       // Nothing scanned yet.
@@ -279,6 +280,10 @@
       {#if frame}
         <span class="total">{bytes(frame.header.size)} · {count(frame.header.items)} items{partial ? ' so far' : ''}</span>
       {/if}
+      <div class="modes" role="group" aria-label="Level of detail">
+        <button class="mode" disabled={maxDepth <= 1} title="Less detail (group folders earlier)" onclick={() => { maxDepth = Math.max(1, maxDepth - 1); requestLayout(); }}>Less Detail</button>
+        <button class="mode" disabled={maxDepth >= 10} title="More detail (draw deeper folders)" onclick={() => { maxDepth = Math.min(10, maxDepth + 1); requestLayout(); }}>More Detail</button>
+      </div>
       <div class="modes" role="group" aria-label="Colour tiles by">
         {#each COLOR_MODES as m (m.id)}
           <button class="mode" class:on={colorMode === m.id} title={m.hint} onclick={() => (colorMode = m.id)}>
