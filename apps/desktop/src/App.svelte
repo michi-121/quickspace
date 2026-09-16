@@ -4,6 +4,14 @@
   import { FLAG_SCANNING, type Frame, type ScanEngine, type ScanProgress, type ScanSummary } from './lib/ipc';
   import { bytes, count, millis } from './lib/format';
   import Treemap from './lib/treemap/Treemap.svelte';
+  import {
+    COLOR_MODES,
+    SIZE_RAMP_TICKS,
+    categoryCss,
+    categoryTotals,
+    sizeRampCss,
+    type ColorMode,
+  } from './lib/treemap/renderer';
 
   let frame = $state.raw<Frame | null>(null);
   let path = $state('');
@@ -12,9 +20,17 @@
   let summary = $state.raw<ScanSummary | null>(null);
   let message = $state('');
   let places = $state<string[]>([]);
+  let colorMode = $state<ColorMode>('branch');
+  let exporting = $state(false);
+  let manager = $state('file manager');
+  /** The item the confirmation dialog is asking about; null when it is closed. */
+  let doomed = $state.raw<ipc.Item | null>(null);
+  let deleting = $state(false);
+  let confirm = $state.raw<HTMLDialogElement | null>(null);
   /** Last navigation: Rust layout time and click-to-screen time. */
   let timing = $state.raw<{ layoutMs: number; totalMs: number } | null>(null);
 
+  let map = $state.raw<Treemap | null>(null);
   let view: ipc.View = { folder: 0, width: 0, height: 0 };
   let scanToken = 0;
   let inflight = false;
@@ -26,9 +42,11 @@
   let engine = $derived((scanning ? progress?.engine : summary?.engine) ?? null);
   /** The folder on screen isn't fully scanned yet, so its totals will still grow. */
   let partial = $derived(frame !== null && (frame.header.flags & FLAG_SCANNING) !== 0);
+  /** Legend rows: bytes per file type among the tiles actually drawn. */
+  let typeTotals = $derived(frame && colorMode === 'type' ? categoryTotals(frame) : []);
 
   onMount(async () => {
-    places = await ipc.places();
+    [places, manager] = await Promise.all([ipc.places(), ipc.fileManager()]);
     const initial = await ipc.startupPath();
     if (initial) startScan(initial);
   });
@@ -37,6 +55,7 @@
     target = target.trim();
     if (!target) return;
     path = target;
+    map?.resetZoom();
     const token = ++scanToken;
     [scanning, message, progress, summary, frame, timing] = [true, '', null, null, null, null];
     view = { ...view, folder: 0 };
@@ -81,6 +100,8 @@
 
   function navigate(folder: number) {
     if (folder === view.folder) return;
+    // A folder always opens whole; a zoom belongs to the folder it was made in.
+    map?.resetZoom();
     view = { ...view, folder };
     navigatedAt = performance.now();
     requestLayout();
@@ -88,6 +109,12 @@
 
   function up() {
     if (crumbs.length > 1) navigate(crumbs[crumbs.length - 2][0]);
+  }
+
+  /** Back to the whole scanned drive or folder, unzoomed. */
+  function fullView() {
+    map?.resetZoom();
+    navigate(0);
   }
 
   function resized(width: number, height: number) {
@@ -106,6 +133,61 @@
   async function browse() {
     const picked = await ipc.pickFolder();
     if (picked) startScan(picked);
+  }
+
+  /** Saves the treemap as it stands, captioned with the folder and its totals. */
+  async function exportImage() {
+    if (!map || !frame || exporting) return;
+    exporting = true;
+    try {
+      const detail = `${bytes(frame.header.size)} · ${count(frame.header.items)} items${partial ? ' so far' : ''}`;
+      const png = await map.toPng(frame.header.path, `${detail} · ${new Date().toLocaleDateString()}`);
+      const saved = await ipc.exportPng(png);
+      message = saved ? `Saved ${saved}` : '';
+    } catch (e) {
+      message = `Couldn't save the image: ${e}`;
+    }
+    exporting = false;
+  }
+
+  async function reveal(node: number) {
+    try {
+      await ipc.reveal(node);
+    } catch (e) {
+      message = String(e);
+    }
+  }
+
+  /** Opens the confirmation. Nothing is deleted until it is confirmed. */
+  function askDelete(item: ipc.Item) {
+    doomed = item;
+    if (!confirm) {
+      message = 'DIAG: dialog ref is null';
+      return;
+    }
+    try {
+      confirm.showModal();
+      message = `DIAG: showModal ok, open=${confirm.open}`;
+    } catch (e) {
+      message = `DIAG: showModal threw ${e}`;
+    }
+  }
+
+  async function confirmDelete() {
+    if (!doomed || deleting) return;
+    deleting = true;
+    const item = doomed;
+    try {
+      const gone = await ipc.deleteToTrash(item.node);
+      message = `Moved ${gone.path} to the Recycle Bin · ${bytes(gone.size)} freed`;
+      // Standing inside what just went: step out to the folder that held it.
+      if (crumbs.some(([node]) => node === item.node)) view = { ...view, folder: gone.parent };
+      requestLayout();
+    } catch (e) {
+      message = `Couldn't delete ${item.path}: ${e}`;
+    }
+    deleting = false;
+    confirm?.close();
   }
 
   const FALLBACK_TAG: Partial<Record<NonNullable<ScanEngine['fallback']>, string>> = {
@@ -134,11 +216,21 @@
   }
 
   function keydown(e: KeyboardEvent) {
+    // The confirmation is modal: navigating or zooming behind it would change
+    // what the map shows while the dialog still names the old item.
+    if (doomed) return;
     const typing = e.target instanceof HTMLInputElement;
     if ((e.key === 'Backspace' && !typing) || (e.altKey && e.key === 'ArrowLeft')) {
       e.preventDefault();
-      up();
+      return up();
     }
+    if (typing || e.ctrlKey || e.altKey || e.metaKey) return;
+    if (e.key === 'Home') fullView();
+    else if (e.key === '+' || e.key === '=') map?.zoomBy(1.6);
+    else if (e.key === '-' || e.key === '_') map?.zoomBy(1 / 1.6);
+    else if (e.key === '0') map?.resetZoom();
+    else return;
+    e.preventDefault();
   }
 </script>
 
@@ -161,20 +253,75 @@
         <button type="submit" class="primary" disabled={!path.trim()}>Scan</button>
       {/if}
     </form>
+    <button
+      type="button"
+      disabled={!frame || frame.count === 0 || exporting}
+      title="Save the treemap as it looks now, as a PNG"
+      onclick={exportImage}>{exporting ? 'Saving…' : 'Export image'}</button
+    >
   </header>
 
   <nav aria-label="Folder path">
+    {#if crumbs.length}
+      <button
+        class="home"
+        disabled={crumbs.length === 1 && !(map?.zoomedIn() ?? false)}
+        title="Back to the whole {crumbs[0][1]} view (Home)"
+        aria-label="Whole drive"
+        onclick={fullView}>⌂</button
+      >
+    {/if}
     {#each crumbs as [node, name], i (node)}
       {#if i > 0}<span class="chevron">›</span>{/if}
       <button class="crumb" disabled={i === crumbs.length - 1} onclick={() => navigate(node)}>{name}</button>
     {/each}
-    {#if frame}
-      <span class="total">{bytes(frame.header.size)} · {count(frame.header.items)} items{partial ? ' so far' : ''}</span>
-    {/if}
+    <div class="right">
+      {#if frame}
+        <span class="total">{bytes(frame.header.size)} · {count(frame.header.items)} items{partial ? ' so far' : ''}</span>
+      {/if}
+      <div class="modes" role="group" aria-label="Colour tiles by">
+        {#each COLOR_MODES as m (m.id)}
+          <button class="mode" class:on={colorMode === m.id} title={m.hint} onclick={() => (colorMode = m.id)}>
+            {m.label}
+          </button>
+        {/each}
+      </div>
+    </div>
   </nav>
 
   <section class="map">
-    <Treemap {frame} onopen={navigate} onup={up} onresize={resized} onpaint={painted} />
+    <Treemap
+      bind:this={map}
+      {frame}
+      {manager}
+      mode={colorMode}
+      onopen={navigate}
+      onreveal={reveal}
+      ondelete={askDelete}
+      onup={up}
+      onresize={resized}
+      onpaint={painted}
+    />
+
+    {#if frame && frame.count > 0 && colorMode !== 'branch'}
+      <div class="legend" title="Covers the tiles on screen; items merged into a “small items” tile aren’t counted.">
+        {#if colorMode === 'size'}
+          <div class="ramp" style:background={sizeRampCss()}></div>
+          <div class="ticks">
+            {#each SIZE_RAMP_TICKS as tick}<span>{bytes(tick)}</span>{/each}
+          </div>
+        {:else}
+          {#each typeTotals as row (row.category.id)}
+            <div class="row">
+              <span class="swatch" style:background={categoryCss(row.category)}></span>
+              <span class="label">{row.category.label}</span>
+              <span class="amount">{bytes(row.bytes)}</span>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    {/if}
+
     {#if !frame || frame.count === 0}
       <div class="empty">
         {#if scanning && (!frame || partial)}
@@ -198,6 +345,34 @@
     {/if}
   </section>
 
+  <!-- Nothing here deletes anything until "Move to Recycle Bin" is pressed.
+       Cancel comes first in the DOM, so it takes focus when the dialog opens
+       and Enter dismisses rather than deletes. -->
+  <dialog class="confirm" bind:this={confirm} onclose={() => (doomed = null)}>
+    {#if doomed}
+      <h2>Move to the Recycle Bin?</h2>
+      <p class="name">{doomed.name}</p>
+      <p class="path">{doomed.path}</p>
+      <p class="meta">
+        {#if doomed.kind === ipc.Kind.Dir}
+          Folder · {count(doomed.items)} items inside · {bytes(doomed.size)} on disk
+        {:else}
+          {bytes(doomed.size)} on disk
+        {/if}
+      </p>
+      {#if doomed.kind === ipc.Kind.Dir}
+        <p class="warn">This folder and everything inside it will be moved.</p>
+      {/if}
+      <p class="note">It goes to the Recycle Bin, so you can put it back from there.</p>
+      <div class="actions">
+        <button onclick={() => confirm?.close()} disabled={deleting}>Cancel</button>
+        <button class="danger" onclick={confirmDelete} disabled={deleting}>
+          {deleting ? 'Moving…' : 'Move to Recycle Bin'}
+        </button>
+      </div>
+    {/if}
+  </dialog>
+
   <footer>
     {#if engine}
       <span
@@ -217,6 +392,10 @@
         {/if}
       {:else if scanning && progress}
         Scanning · {count(progress.files)} files · {count(progress.dirs)} folders · {(progress.elapsed_ms / 1000).toFixed(1)} s
+      {:else if message}
+        <!-- What just happened outranks the scan summary, which otherwise
+             sits here for the rest of the session and hides every result. -->
+        {message}
       {:else if summary}
         {count(summary.files)} files and {count(summary.dirs)} folders in {(summary.elapsed_ms / 1000).toFixed(1)} s
         {#if summary.unreadable}· {count(summary.unreadable)} unreadable{/if}
@@ -304,6 +483,19 @@
     overflow: hidden;
     white-space: nowrap;
   }
+  .home {
+    padding: 1px 7px;
+    margin-right: 4px;
+    border: none;
+    background: none;
+    color: var(--muted);
+    font-size: 15px;
+    line-height: 1;
+  }
+  .home:hover:not(:disabled) {
+    color: var(--text);
+    background: #ffffff10;
+  }
   .crumb {
     padding: 2px 6px;
     border: none;
@@ -316,11 +508,81 @@
   .chevron {
     color: var(--muted);
   }
-  .total {
+  .right {
+    display: flex;
+    align-items: center;
+    gap: 12px;
     margin-left: auto;
     padding-left: 12px;
+  }
+  .total {
     color: var(--muted);
     font-variant-numeric: tabular-nums;
+  }
+  .modes {
+    display: flex;
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    overflow: hidden;
+  }
+  .mode {
+    padding: 2px 9px;
+    border: none;
+    border-radius: 0;
+    background: none;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .mode + .mode {
+    border-left: 1px solid var(--line);
+  }
+  .mode.on {
+    background: #2b3340;
+    color: var(--text);
+  }
+  .legend {
+    position: absolute;
+    left: 12px;
+    bottom: 12px;
+    z-index: 1;
+    padding: 7px 9px;
+    border-radius: 6px;
+    background: #0d0f13e6;
+    border: 1px solid #ffffff1f;
+    box-shadow: 0 6px 20px #0008;
+    font-size: 11px;
+    color: var(--muted);
+    cursor: help;
+    font-variant-numeric: tabular-nums;
+  }
+  .ramp {
+    width: 210px;
+    height: 9px;
+    border-radius: 2px;
+  }
+  .ticks {
+    display: flex;
+    justify-content: space-between;
+    margin-top: 3px;
+  }
+  .legend .row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    line-height: 1.6;
+  }
+  .swatch {
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    flex: none;
+  }
+  .legend .label {
+    color: var(--text);
+  }
+  .legend .amount {
+    margin-left: auto;
+    padding-left: 14px;
   }
   .map {
     position: relative;
@@ -383,5 +645,60 @@
   }
   .error {
     color: var(--danger);
+  }
+  .confirm {
+    width: min(460px, calc(100vw - 48px));
+    padding: 18px 20px 16px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--panel);
+    color: var(--text);
+  }
+  .confirm::backdrop {
+    background: #000a;
+  }
+  .confirm h2 {
+    margin: 0 0 12px;
+    font-size: 15px;
+  }
+  .confirm p {
+    margin: 0;
+  }
+  .confirm .name {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+  }
+  .confirm .path {
+    margin: 2px 0 6px;
+    color: var(--muted);
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .confirm .meta {
+    color: var(--muted);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+  }
+  .confirm .warn {
+    margin-top: 10px;
+    color: var(--danger);
+  }
+  .confirm .note {
+    margin-top: 10px;
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 18px;
+  }
+  .danger {
+    background: #8c2f28;
+    border-color: #a53c33;
+  }
+  .danger:hover:not(:disabled) {
+    background: #9d362e;
   }
 </style>

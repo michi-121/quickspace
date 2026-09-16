@@ -199,6 +199,56 @@ export async function layout(view: View): Promise<Frame | null> {
   return Frame.decode(await invoke('layout', { view }));
 }
 
+/**
+ * Saves `png` to a file the user picks, and gives back the path written, or
+ * null if they dismissed the dialog. The bytes go as a raw body, so a
+ * multi-megabyte image doesn't cross the IPC as a JSON number array.
+ */
+export async function exportPng(png: Blob): Promise<string | null> {
+  return invoke<string | null>('export_png', new Uint8Array(await png.arrayBuffer()));
+}
+
+/**
+ * Shows the item in the desktop's file manager. Takes the node, not a path:
+ * the frame's names are decoded for display, so a name that isn't valid
+ * Unicode would not survive the trip back.
+ */
+export const reveal = (node: number) => invoke<void>('reveal', { node });
+
+/** What this desktop calls its file manager, for the menu item. */
+export const fileManager = () => invoke<string>('file_manager');
+
+/** One item as the treemap knows it, for the menu and the delete dialog. */
+export interface Item {
+  node: number;
+  name: string;
+  path: string;
+  /** A [`Kind`] value. */
+  kind: number;
+  /** Size on disk. */
+  size: number;
+  /** For folders, the items below it at all depths. */
+  items: number;
+}
+
+export interface Deleted {
+  path: string;
+  /** Size on disk of what went, as the scan had it. */
+  size: number;
+  /** The deleted item's folder, to show if the view was inside it. */
+  parent: number;
+}
+
+/**
+ * Moves the item to the recycle bin and drops it from the scanned tree, so
+ * the treemap updates without rescanning. Never deletes permanently.
+ *
+ * Takes the node rather than a path for the same reason as `reveal`, and here
+ * it matters far more: the path the dialog showed is a display rendering, and
+ * the delete must land on the file the user was actually looking at.
+ */
+export const deleteToTrash = (node: number) => invoke<Deleted>('delete_to_trash', { node });
+
 export const cancelScan = () => invoke<void>('cancel_scan');
 export const pickFolder = () => invoke<string | null>('pick_folder');
 export const startupPath = () => invoke<string | null>('startup_path');

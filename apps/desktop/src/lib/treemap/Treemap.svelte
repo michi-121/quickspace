@@ -1,20 +1,39 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { FLAG_READ_ERROR, FLAG_SCANNING, type Frame, Kind } from '../ipc';
+  import { FLAG_READ_ERROR, FLAG_SCANNING, type Frame, type Item, Kind } from '../ipc';
   import { bytes, count } from '../format';
-  import { Renderer, STRIPE_SPEED } from './renderer';
+  import { type ColorMode, MAX_ZOOM, Renderer, STRIPE_SPEED, type Viewport } from './renderer';
 
   interface Props {
     frame: Frame | null;
+    /** How tiles are coloured. */
+    mode?: ColorMode;
+    /** What this desktop calls its file manager, for the context menu. */
+    manager?: string;
     /** A folder tile was clicked. */
     onopen: (folder: number) => void;
+    /** "Reveal" was chosen for an item; a merged tile gives its folder. */
+    onreveal?: (node: number) => void;
+    /** "Move to Recycle Bin" was chosen. The caller confirms before deleting. */
+    ondelete?: (item: Item) => void;
     /** Mouse back button. */
     onup: () => void;
+    /** The size to lay the folder out for: the viewport times the zoom. */
     onresize: (width: number, height: number) => void;
     /** A frame reached the screen. */
     onpaint?: (frame: Frame) => void;
   }
-  let { frame, onopen, onup, onresize, onpaint }: Props = $props();
+  let {
+    frame,
+    mode = 'branch',
+    manager = 'file manager',
+    onopen,
+    onreveal,
+    ondelete,
+    onup,
+    onresize,
+    onpaint,
+  }: Props = $props();
 
   let host: HTMLDivElement;
   let canvas: HTMLCanvasElement;
@@ -29,6 +48,93 @@
   let uploaded: Frame | null = null;
   let timer = 0;
   const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  /** Magnification. The folder is laid out for `viewport * zoom`, so zooming
+   *  resolves small files into tiles of their own instead of enlarging them. */
+  let zoom = $state(1);
+  /** Scroll position within the zoomed map, in CSS px; always 0,0 at zoom 1. */
+  let panX = $state(0);
+  let panY = $state(0);
+  let dragging = $state(false);
+  /** Set while a pointer drag is panning, so the release isn't taken as a click. */
+  let panned = false;
+
+  export function zoomedIn() {
+    return zoom > 1;
+  }
+
+  /** Back to the whole folder at 1x. */
+  export function resetZoom() {
+    setZoom(1);
+  }
+
+  /** Steps the zoom about the middle of the window, for the keyboard. */
+  export function zoomBy(factor: number) {
+    setZoom(zoom * factor);
+  }
+
+  /** Height of the caption strip above an exported image, in CSS px. */
+  const CAPTION = 34;
+
+  /**
+   * The treemap exactly as it is on screen, as a PNG, with `title` and
+   * `detail` captioned above it. Drawn at the display's pixel density, so the
+   * image is as sharp as the window.
+   */
+  export async function toPng(title: string, detail: string): Promise<Blob> {
+    const strip = Math.round(CAPTION * dpr);
+    const out = document.createElement('canvas');
+    [out.width, out.height] = [canvas.width, canvas.height + strip];
+    const g = out.getContext('2d')!;
+    g.fillStyle = '#16181c';
+    g.fillRect(0, 0, out.width, out.height);
+    // The GL buffer is kept (preserveDrawingBuffer), but redraw so that a
+    // frame that arrived without a repaint can't be missed.
+    draw();
+    g.drawImage(canvas, 0, strip);
+    g.drawImage(labels, 0, strip);
+
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.textBaseline = 'middle';
+    g.fillStyle = '#8d95a1';
+    g.font = '11px "Segoe UI", system-ui, sans-serif';
+    const right = g.measureText(detail).width;
+    g.fillText(detail, width - right - 12, CAPTION / 2);
+    g.fillStyle = '#eef0f3';
+    g.font = '600 13px "Segoe UI", system-ui, sans-serif';
+    fillFitted(g, title, 12, CAPTION / 2, width - right - 36);
+    g.fillStyle = '#2b2f37';
+    g.fillRect(0, CAPTION - 1, width, 1);
+
+    return new Promise((resolve, reject) =>
+      out.toBlob((b) => (b ? resolve(b) : reject(new Error('the image could not be encoded'))), 'image/png'),
+    );
+  }
+
+  /**
+   * Zooms to `next`, keeping the map point under `fx`, `fy` (canvas CSS px,
+   * the centre by default) where it is, and asks for a layout at the new size.
+   */
+  function setZoom(next: number, fx = width / 2, fy = height / 2) {
+    next = Math.min(MAX_ZOOM, Math.max(1, next));
+    if (next === zoom) return;
+    const k = next / zoom;
+    [panX, panY] = [(panX + fx) * k - fx, (panY + fy) * k - fy];
+    zoom = next;
+    clampPan();
+    onresize(width * zoom, height * zoom);
+  }
+
+  /** Keeps the scroll position inside the map; at zoom 1 there is nowhere to scroll. */
+  function clampPan() {
+    panX = Math.min(Math.max(panX, 0), Math.max(0, width * (zoom - 1)));
+    panY = Math.min(Math.max(panY, 0), Math.max(0, height * (zoom - 1)));
+  }
+
+  /** The part of the zoomed map on screen, for the renderer and the transforms. */
+  function viewport(): Viewport {
+    return { x: panX, y: panY, w: width * zoom, h: height * zoom };
+  }
 
   let pointer = $state<{ x: number; y: number } | null>(null);
   let hover = $derived(frame && pointer ? hitAt(frame, pointer.x, pointer.y) : -1);
@@ -47,27 +153,44 @@
         c.width = Math.round(width * dpr);
         c.height = Math.round(height * dpr);
       }
+      clampPan();
       paint(frame);
-      onresize(width, height);
+      onresize(width * zoom, height * zoom);
     });
     observer.observe(host);
+    // Not through `onwheel`: the zoom has to be able to cancel the default.
+    host.addEventListener('wheel', wheel, { passive: false });
     return () => {
       observer.disconnect();
+      host.removeEventListener('wheel', wheel);
       clearTimeout(timer);
     };
   });
 
-  $effect(() => paint(frame));
+  // Reads both `frame` and `mode`, so either one repaints.
+  $effect(() => paint(frame, mode));
 
-  function paint(f: Frame | null) {
+  // A new frame renumbers the tiles, so a menu opened on the old one would
+  // act on the wrong item. Navigating and every scan update land here.
+  $effect(() => {
+    frame;
+    menu = null;
+  });
+
+  function paint(f: Frame | null, colors: ColorMode = mode) {
     if (!renderer || !width) return;
-    if (f !== uploaded) {
-      renderer.setFrame(f);
-      uploaded = f;
-    }
+    renderer.setFrame(f, colors);
+    uploaded = f;
     draw();
     paintLabels(f);
     if (f) requestAnimationFrame(() => onpaint?.(f));
+  }
+
+  /** Redraws the frame already uploaded, after a pan. */
+  function redraw() {
+    if (!renderer || !width) return;
+    draw();
+    paintLabels(frame);
   }
 
   /**
@@ -75,7 +198,7 @@
    * its stripes have drifted a device pixel, rather than at the display's rate.
    */
   function draw() {
-    renderer!.draw(width, height, dpr, still ? 0 : performance.now());
+    renderer!.draw(dpr, viewport(), still ? 0 : performance.now());
     if (!still && !timer && uploaded && uploaded.header.flags & FLAG_SCANNING) {
       timer = setTimeout(
         () =>
@@ -88,13 +211,15 @@
     }
   }
 
+  /** Canvas CSS px per frame px. A frame laid out for an older zoom or size is
+   *  stretched to the current one until its replacement arrives. */
   function scaleOf(f: Frame) {
-    return { sx: width / f.header.width, sy: height / f.header.height };
+    return { sx: (width * zoom) / f.header.width, sy: (height * zoom) / f.header.height };
   }
 
   function hitAt(f: Frame, x: number, y: number) {
     const { sx, sy } = scaleOf(f);
-    return f.hit(x / sx, y / sy);
+    return f.hit((x + panX) / sx, (y + panY) / sy);
   }
 
   function paintLabels(f: Frame | null) {
@@ -107,8 +232,9 @@
     g.font = '11px "Segoe UI", system-ui, sans-serif';
     g.textBaseline = 'middle';
     for (let i = 0; i < f.count; i++) {
-      const [x, y, w, h] = [r[4 * i] * sx, r[4 * i + 1] * sy, r[4 * i + 2] * sx, r[4 * i + 3] * sy];
+      const [x, y, w, h] = [r[4 * i] * sx - panX, r[4 * i + 1] * sy - panY, r[4 * i + 2] * sx, r[4 * i + 3] * sy];
       if (w < 40 || h < 14) continue;
+      if (x > width || y > height || x + w < 0 || y + h < 0) continue; // off screen when zoomed in
       const kind = f.kind(i);
       if (kind === Kind.Dir && f.hasHeader(i)) {
         g.fillStyle = '#eef0f3e6';
@@ -142,7 +268,7 @@
   function box(f: Frame, i: number) {
     const { sx, sy } = scaleOf(f);
     const r = f.rects;
-    return `left:${r[4 * i] * sx}px;top:${r[4 * i + 1] * sy}px;width:${r[4 * i + 2] * sx}px;height:${r[4 * i + 3] * sy}px`;
+    return `left:${r[4 * i] * sx - panX}px;top:${r[4 * i + 1] * sy - panY}px;width:${r[4 * i + 2] * sx}px;height:${r[4 * i + 3] * sy}px`;
   }
 
   function describe(f: Frame, i: number) {
@@ -164,18 +290,116 @@
     };
   }
 
+  /** Everything a menu action needs about a tile, captured before the next
+   *  frame renumbers the tiles. */
+  function itemAt(i: number): Item {
+    const f = frame!;
+    return {
+      node: f.node[i],
+      name: f.name(i),
+      path: f.path(i),
+      kind: f.kind(i),
+      size: f.size[i],
+      items: f.items[i],
+    };
+  }
+
+  function menuStyle(m: { x: number; y: number }) {
+    const flipX = m.x > width - 230;
+    const flipY = m.y > height - 130;
+    return `left:${m.x}px;top:${m.y}px;transform:translate(${flipX ? '-100%' : '0'},${flipY ? '-100%' : '0'})`;
+  }
+
   function tipStyle(p: { x: number; y: number }) {
     const flipX = p.x > width - 340;
     const flipY = p.y > height - 110;
     return `left:${p.x}px;top:${p.y}px;transform:translate(${flipX ? 'calc(-100% - 14px)' : '14px'},${flipY ? 'calc(-100% - 12px)' : '18px'})`;
   }
 
+  /** The open context menu: where it sits, and the tile it acts on. */
+  let menu = $state.raw<{ x: number; y: number; tile: number } | null>(null);
+
+  /**
+   * Whether the event landed on the tiles rather than on something drawn over
+   * them (the zoom controls, the menu). Those are children of the host, so
+   * without this a click on a control would also open the tile behind it.
+   */
+  function onMap(e: Event) {
+    return e.target === canvas || e.target === labels || e.target === host;
+  }
+
+  function openMenu(e: MouseEvent) {
+    e.preventDefault();
+    if (!onMap(e)) return;
+    const r = host.getBoundingClientRect();
+    const [x, y] = [e.clientX - r.left, e.clientY - r.top];
+    const tile = frame ? hitAt(frame, x, y) : -1;
+    menu = tile >= 0 ? { x, y, tile } : null;
+  }
+
+  /** Runs `act` on the menu's tile, then closes the menu. The click stops
+   *  here: the menu sits over the tiles, and must not also open one. */
+  function choose(e: MouseEvent, act: (node: number) => void) {
+    e.stopPropagation();
+    const m = menu;
+    menu = null;
+    if (m && frame) act(frame.node[m.tile]);
+  }
+
+  /** Where the pointer was at the last pan step, in client px. */
+  let dragFrom: { x: number; y: number } | null = null;
+
+  function down(e: PointerEvent) {
+    // At 1x the whole map is on screen, so a left press is only ever a click.
+    if (e.button !== 0 || zoom === 1) return;
+    dragFrom = { x: e.clientX, y: e.clientY };
+    panned = false;
+    host.setPointerCapture(e.pointerId);
+  }
+
   function move(e: PointerEvent) {
+    // No tile tooltip while the pointer is over the controls drawn on the map.
+    // A drag captures the pointer to the host, so panning still reads as on-map.
+    if (!onMap(e)) {
+      pointer = null;
+      return;
+    }
     const r = host.getBoundingClientRect();
     pointer = { x: e.clientX - r.left, y: e.clientY - r.top };
+    if (!dragFrom) return;
+    const [dx, dy] = [e.clientX - dragFrom.x, e.clientY - dragFrom.y];
+    // A hand that shifts a pixel or two while clicking isn't a drag.
+    if (!panned && Math.abs(dx) + Math.abs(dy) < 3) return;
+    [panned, dragging, dragFrom] = [true, true, { x: e.clientX, y: e.clientY }];
+    [panX, panY] = [panX - dx, panY - dy];
+    clampPan();
+    redraw();
+  }
+
+  function up(e: PointerEvent) {
+    if (!dragFrom) return;
+    host.releasePointerCapture(e.pointerId);
+    [dragFrom, dragging] = [null, false];
+  }
+
+  function wheel(e: WheelEvent) {
+    e.preventDefault();
+    const r = host.getBoundingClientRect();
+    // Lines (deltaMode 1) are worth far more than pixels.
+    const factor = Math.exp(-e.deltaY * (e.deltaMode === 1 ? 0.06 : 0.002));
+    setZoom(zoom * factor, e.clientX - r.left, e.clientY - r.top);
   }
 
   function click(e: MouseEvent) {
+    if (panned) {
+      panned = false; // the press ended a pan, so it doesn't also open a folder
+      return;
+    }
+    if (menu) {
+      menu = null; // a click anywhere else dismisses the menu, and does nothing more
+      return;
+    }
+    if (!onMap(e)) return; // the zoom controls have already handled it
     if (e.button === 0 && frame && target >= 0) onopen(frame.node[target]);
   }
 
@@ -187,19 +411,70 @@
   }
 </script>
 
+<svelte:window
+  onkeydown={(e) => {
+    if (e.key === 'Escape' && menu) menu = null;
+  }}
+/>
+
 <div
   class="treemap"
   bind:this={host}
+  onpointerdown={down}
   onpointermove={move}
+  onpointerup={up}
+  onpointercancel={up}
   onpointerleave={() => (pointer = null)}
   onclick={click}
+  oncontextmenu={openMenu}
   onmouseup={auxup}
-  style:cursor={target >= 0 ? 'pointer' : 'default'}
+  style:cursor={dragging ? 'grabbing' : target >= 0 ? 'pointer' : zoom > 1 ? 'grab' : 'default'}
   role="presentation"
 >
   <canvas bind:this={canvas}></canvas>
   <canvas bind:this={labels}></canvas>
-  {#if frame && hover >= 0 && pointer}
+
+  {#if frame && frame.count > 0}
+    <div class="zoom" role="group" aria-label="Zoom">
+      <button onclick={() => setZoom(zoom / 1.6)} disabled={zoom <= 1} title="Zoom out (−)" aria-label="Zoom out">−</button>
+      <span class="level" title="Files too small to draw are merged; zooming in lays them out separately."
+        >{Math.round(zoom * 100)}%</span
+      >
+      <button
+        onclick={() => setZoom(zoom * 1.6)}
+        disabled={zoom >= MAX_ZOOM}
+        title="Zoom in (+)"
+        aria-label="Zoom in">+</button
+      >
+      <button onclick={resetZoom} disabled={zoom === 1} title="Fit the folder in the window (0)">Fit</button>
+    </div>
+  {/if}
+
+  {#if menu && frame}
+    {@const info = describe(frame, menu.tile)}
+    <div class="menu" style={menuStyle(menu)} role="menu">
+      <div class="head">
+        <div class="name">{info.name}</div>
+        <div class="path">{info.path}</div>
+      </div>
+      {#if frame.kind(menu.tile) === Kind.Dir}
+        <button role="menuitem" onclick={(e) => choose(e, onopen)}>Open</button>
+      {/if}
+      <button role="menuitem" onclick={(e) => choose(e, (n) => onreveal?.(n))}>
+        {frame.kind(menu.tile) === Kind.Rest ? `Show the folder in ${manager}` : `Reveal in ${manager}`}
+      </button>
+      <!-- Not offered for a merged tile: its node is the folder holding the
+           items, so deleting it would take far more than the tile stands for. -->
+      {#if frame.kind(menu.tile) !== Kind.Rest}
+        {@const tile = menu.tile}
+        <button class="danger" role="menuitem" onclick={(e) => choose(e, () => ondelete?.(itemAt(tile)))}>
+          Move to Recycle Bin…
+        </button>
+      {/if}
+    </div>
+  {/if}
+
+  {#if frame && hover >= 0 && pointer && !dragging && !menu}
     {#if target >= 0}
       <div class="outline target" style={box(frame, target)}></div>
     {/if}
@@ -233,6 +508,95 @@
     width: 100%;
     height: 100%;
   }
+  .zoom {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    /* Above the tooltip and the menu: a control you can see but not reach,
+       because a tooltip for the tile behind it is in the way, is worse than
+       a tooltip that gets clipped. */
+    z-index: 4;
+    display: flex;
+    align-items: stretch;
+    border: 1px solid #ffffff1f;
+    border-radius: 6px;
+    background: #0d0f13e6;
+    box-shadow: 0 6px 20px #0008;
+    overflow: hidden;
+    font-size: 12px;
+  }
+  .zoom button {
+    min-width: 28px;
+    padding: 3px 8px;
+    border: none;
+    background: none;
+    color: #c9ced6;
+    font: inherit;
+    cursor: pointer;
+  }
+  .zoom button:hover:not(:disabled) {
+    background: #ffffff14;
+  }
+  .zoom button:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+  .level {
+    display: grid;
+    place-items: center;
+    min-width: 48px;
+    color: #8d95a1;
+    border-inline: 1px solid #ffffff1f;
+    cursor: help;
+    font-variant-numeric: tabular-nums;
+  }
+  .menu {
+    position: absolute;
+    z-index: 3;
+    /* Absolute boxes are sized against the room to their right, which near
+       the right edge is almost none; the flip is a transform and comes too
+       late to help. max-content sizes to the text instead. */
+    width: max-content;
+    min-width: 200px;
+    max-width: 300px;
+    padding: 4px;
+    border-radius: 6px;
+    background: #191c22f7;
+    border: 1px solid #ffffff24;
+    box-shadow: 0 8px 26px #000a;
+    font-size: 12px;
+  }
+  .menu .head {
+    padding: 4px 8px 6px;
+    border-bottom: 1px solid #ffffff14;
+    margin-bottom: 4px;
+  }
+  .menu button {
+    display: block;
+    width: 100%;
+    padding: 5px 8px;
+    border: none;
+    border-radius: 4px;
+    background: none;
+    color: #d7dbe2;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .menu button:hover {
+    background: #2f66c4;
+    color: #fff;
+  }
+  .menu button.danger {
+    margin-top: 2px;
+    border-top: 1px solid #ffffff14;
+    border-radius: 0 0 4px 4px;
+    color: #ff9c94;
+  }
+  .menu button.danger:hover {
+    background: #8c2f28;
+    color: #fff;
+  }
   .outline {
     position: absolute;
     pointer-events: none;
@@ -251,6 +615,7 @@
     position: absolute;
     z-index: 2;
     pointer-events: none;
+    width: max-content;
     max-width: 320px;
     padding: 7px 9px;
     border-radius: 6px;

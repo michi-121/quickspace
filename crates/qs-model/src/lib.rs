@@ -42,6 +42,9 @@ pub const FLAG_OTHER_FS: u8 = 1 << 2;
 /// The scan hasn't finished this folder's subtree yet: its totals so far are
 /// a lower bound. Never set on a finished scan's tree.
 pub const FLAG_SCANNING: u8 = 1 << 3;
+/// Deleted since the scan, by [`Tree::remove`]. The node keeps its index but
+/// counts for nothing: no size, no items, no children.
+pub const FLAG_REMOVED: u8 = 1 << 4;
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
@@ -217,6 +220,38 @@ impl Tree {
         }
     }
 
+    /// Drops `id` and everything under it, as if it had left the disk, and
+    /// takes its totals off every ancestor. Lets the UI show a deletion
+    /// without rescanning.
+    ///
+    /// The node keeps its index, so ids held elsewhere stay valid, but it is
+    /// marked [`FLAG_REMOVED`] and left with no size, no items and no
+    /// children, so layouts and queries pass over it and its subtree.
+    /// Removing [`ROOT`], or a node already removed, does nothing.
+    pub fn remove(&mut self, id: NodeId) {
+        if id == ROOT || self.nodes[id as usize].flags & FLAG_REMOVED != 0 {
+            return;
+        }
+        let n = &mut self.nodes[id as usize];
+        // The node counts for one item itself, on top of its descendants.
+        let (size, alloc, items) = (n.size, n.alloc, n.items + 1);
+        let mut up = n.parent;
+        (n.size, n.alloc, n.items, n.child_count) = (0, 0, 0, 0);
+        n.flags |= FLAG_REMOVED;
+        loop {
+            let a = &mut self.nodes[up as usize];
+            // Saturating to mirror `attach_children`: totals that saturated on
+            // the way up must not wrap on the way down.
+            a.size = a.size.saturating_sub(size);
+            a.alloc = a.alloc.saturating_sub(alloc);
+            a.items -= items;
+            if up == ROOT {
+                break;
+            }
+            up = a.parent;
+        }
+    }
+
     pub fn set_flags(&mut self, id: NodeId, flags: u8) {
         self.nodes[id as usize].flags |= flags;
     }
@@ -282,6 +317,23 @@ impl Tree {
     /// Path for display. Invalid sequences (e.g. unpaired surrogates) become U+FFFD.
     pub fn path_lossy(&self, id: NodeId) -> String {
         String::from_utf8_lossy(&self.path(id)).into_owned()
+    }
+
+    /// Full path as a real OS path, for opening or revealing the item.
+    ///
+    /// Unlike [`Tree::path_lossy`] this is exact: a name that isn't valid
+    /// Unicode still round-trips, so the path names the file it came from.
+    pub fn os_path(&self, id: NodeId) -> std::path::PathBuf {
+        let bytes = self.path(id);
+        #[cfg(windows)]
+        // SAFETY: names are stored in exactly the encoding
+        // `OsStr::as_encoded_bytes` produces -- the walker copies them from
+        // one, and the MFT reader writes the same WTF-8 out of UTF-16 -- and
+        // `path` joins them with an ASCII separator, which is a boundary.
+        let name = unsafe { std::ffi::OsString::from_encoded_bytes_unchecked(bytes) };
+        #[cfg(not(windows))]
+        let name = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(bytes);
+        name.into()
     }
 
     /// The `n` nodes with the largest `key` among those matching `filter`,
@@ -362,6 +414,12 @@ impl Tree {
                         "node {c}: parent is {}, expected {id}",
                         child.parent
                     ));
+                }
+                // A removed child was subtracted from these totals, so it
+                // must not be counted back in. Its own subtree is orphaned
+                // and unreachable, and is checked on its own terms below.
+                if child.flags & FLAG_REMOVED != 0 {
+                    continue;
                 }
                 size += child.size;
                 alloc += child.alloc;
@@ -512,6 +570,26 @@ mod tests {
         assert_eq!(t.name(6), b"z");
         assert_eq!(t.parent(6), Some(2));
         assert_eq!(t.parent(ROOT), None);
+        assert_eq!(t.os_path(5).as_os_str().as_encoded_bytes(), t.path(5));
+    }
+
+    /// A name that isn't valid Unicode survives `os_path` but not `path_lossy`.
+    #[test]
+    fn os_path_round_trips_an_unpaired_surrogate() {
+        let mut t = Tree::new(b"/data");
+        let mut name = Vec::new();
+        push_wtf8([0xD83D], &mut name);
+        let e = [NewEntry {
+            name_off: 0,
+            name_len: name.len() as u16,
+            kind: Kind::File,
+            flags: 0,
+            size: 1,
+            alloc: 1,
+        }];
+        t.attach_children(ROOT, 1, &e, &name);
+        assert_eq!(t.os_path(1).as_os_str().as_encoded_bytes(), t.path(1));
+        assert!(t.path_lossy(1).contains('\u{FFFD}'));
     }
 
     #[test]
@@ -534,6 +612,46 @@ mod tests {
         t.validate().unwrap();
         t.clear_flags(1, FLAG_SCANNING);
         assert!(t.validate().is_err());
+    }
+
+    #[test]
+    fn remove_takes_a_file_off_every_ancestor() {
+        let mut t = sample();
+        let (root, a) = (t.node(ROOT).size(), t.node(1).size());
+        t.remove(5); // root/a/y, 200 bytes
+        t.validate().unwrap();
+        assert_eq!(t.node(5).size(), 0);
+        assert_eq!(t.node(5).flags() & FLAG_REMOVED, FLAG_REMOVED);
+        assert_eq!(t.node(1).size(), a - 200);
+        assert_eq!(t.node(ROOT).size(), root - 200);
+        // One item fewer below both, and the node itself is what went.
+        assert_eq!(t.node(1).items(), 1);
+        assert_eq!(t.node(ROOT).items(), 5);
+    }
+
+    #[test]
+    fn remove_takes_a_whole_folder_with_it() {
+        let mut t = sample();
+        let root = t.node(ROOT).size();
+        t.remove(1); // root/a, holding x and y
+        t.validate().unwrap();
+        assert_eq!(t.node(ROOT).size(), root - 300);
+        // The folder, x and y: three items gone.
+        assert_eq!(t.node(ROOT).items(), 3);
+        assert_eq!(t.node(1).children().len(), 0);
+    }
+
+    #[test]
+    fn remove_is_idempotent_and_spares_the_root() {
+        let mut t = sample();
+        let (size, items) = (t.node(ROOT).size(), t.node(ROOT).items());
+        t.remove(5);
+        t.remove(5); // a second time must not subtract twice
+        assert_eq!(t.node(ROOT).size(), size - 200);
+        assert_eq!(t.node(ROOT).items(), items - 1);
+        t.remove(ROOT);
+        assert_eq!(t.node(ROOT).size(), size - 200);
+        t.validate().unwrap();
     }
 
     #[test]
