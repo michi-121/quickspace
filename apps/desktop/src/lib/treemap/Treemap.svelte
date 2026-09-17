@@ -350,6 +350,7 @@
   let dragFrom: { x: number; y: number } | null = null;
 
   function down(e: PointerEvent) {
+    if (!onMap(e)) return;
     // At 1x the whole map is on screen, so a left press is only ever a click.
     if (e.button !== 0 || zoom === 1) return;
     dragFrom = { x: e.clientX, y: e.clientY };
