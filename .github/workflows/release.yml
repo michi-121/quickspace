@@ -54,8 +54,8 @@ jobs:
         with:
           projectPath: "apps/desktop"
           args: ${{ matrix.args }}
-          tagName: v__VERSION__
-          releaseName: "QuickSpace v__VERSION__"
+          tagName: ${{ github.ref_name }}
+          releaseName: "QuickSpace ${{ github.ref_name }}"
           releaseBody: "See the assets to download this version and install."
           releaseDraft: true
           prerelease: false
