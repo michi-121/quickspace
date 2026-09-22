@@ -6,6 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "build:macos": "tauri build --target universal-apple-darwin",
+    "build:macos:arm": "tauri build --target aarch64-apple-darwin",
+    "build:macos:x86": "tauri build --target x86_64-apple-darwin",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "tauri": "tauri"
   },

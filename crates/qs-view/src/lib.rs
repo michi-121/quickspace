@@ -97,11 +97,15 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64, max_depth: O
     let mut queue = VecDeque::from([(NO_PARENT, folder, viewport, 0u8)]);
     // (size, child); None stands for the merged small children.
     let mut items: Vec<(u64, Option<NodeId>)> = Vec::new();
+    let min_area = match max_depth {
+        Some(d) => MIN_AREA + 20.0 * (10.0 - (d.clamp(1, 10) as f64)),
+        None => MIN_AREA,
+    };
 
     while let Some((parent, dir, bounds, depth)) = queue.pop_front() {
         let d = tree.node(dir);
-        // Children smaller than this would get under MIN_AREA pixels.
-        let cutoff = d.alloc() as f64 * MIN_AREA / bounds.area();
+        // Children smaller than this would get under min_area pixels.
+        let cutoff = d.alloc() as f64 * min_area / bounds.area();
         items.clear();
         let (mut rest_size, mut rest_count, mut rest_last, mut rest_flags) =
             (0u64, 0u32, ROOT, 0u8);

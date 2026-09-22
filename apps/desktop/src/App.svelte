@@ -32,6 +32,16 @@
 
   let map = $state.raw<Treemap | null>(null);
   let maxDepth = $state<number>(3);
+
+  function lessDetail() {
+    maxDepth = Math.max(1, maxDepth - 1);
+    requestLayout();
+  }
+
+  function moreDetail() {
+    maxDepth = Math.min(10, maxDepth + 1);
+    requestLayout();
+  }
   let view: ipc.View = { folder: 0, width: 0, height: 0 };
   let scanToken = 0;
   let inflight = false;
@@ -263,26 +273,29 @@
   </header>
 
   <nav aria-label="Folder path">
-    {#if crumbs.length}
-      <button
-        class="home"
-        disabled={crumbs.length === 1 && !(map?.zoomedIn() ?? false)}
-        title="Back to the whole {crumbs[0][1]} view (Home)"
-        aria-label="Whole drive"
-        onclick={fullView}>⌂</button
-      >
-    {/if}
-    {#each crumbs as [node, name], i (node)}
-      {#if i > 0}<span class="chevron">›</span>{/if}
-      <button class="crumb" disabled={i === crumbs.length - 1} onclick={() => navigate(node)}>{name}</button>
-    {/each}
+    <div class="crumbs">
+      {#if crumbs.length}
+        <button
+          class="home"
+          disabled={crumbs.length === 1 && !(map?.zoomedIn() ?? false)}
+          title="Back to the whole {crumbs[0][1]} view (Home)"
+          aria-label="Whole drive"
+          onclick={fullView}>⌂</button
+        >
+      {/if}
+      {#each crumbs as [node, name], i (node)}
+        {#if i > 0}<span class="chevron">›</span>{/if}
+        <button class="crumb" disabled={i === crumbs.length - 1} onclick={() => navigate(node)}>{name}</button>
+      {/each}
+    </div>
     <div class="right">
       {#if frame}
         <span class="total">{bytes(frame.header.size)} · {count(frame.header.items)} items{partial ? ' so far' : ''}</span>
       {/if}
       <div class="modes" role="group" aria-label="Level of detail">
-        <button class="mode" disabled={maxDepth <= 1} title="Less detail (group folders earlier)" onclick={() => { maxDepth = Math.max(1, maxDepth - 1); requestLayout(); }}>Less Detail</button>
-        <button class="mode" disabled={maxDepth >= 10} title="More detail (draw deeper folders)" onclick={() => { maxDepth = Math.min(10, maxDepth + 1); requestLayout(); }}>More Detail</button>
+        <button class="mode" disabled={maxDepth <= 1} title="Less detail (group folders earlier)" onclick={lessDetail}>Less</button>
+        <span class="mode on" style="cursor:default" title="Level of detail">Detail {maxDepth}</span>
+        <button class="mode" disabled={maxDepth >= 10} title="More detail (draw deeper folders)" onclick={moreDetail}>More</button>
       </div>
       <div class="modes" role="group" aria-label="Colour tiles by">
         {#each COLOR_MODES as m (m.id)}
@@ -487,6 +500,17 @@
     border-bottom: 1px solid var(--line);
     overflow: hidden;
     white-space: nowrap;
+  }
+  .crumbs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .crumbs::-webkit-scrollbar {
+    display: none;
   }
   .home {
     padding: 1px 7px;
