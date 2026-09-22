@@ -98,7 +98,10 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64, max_depth: O
     // (size, child); None stands for the merged small children.
     let mut items: Vec<(u64, Option<NodeId>)> = Vec::new();
     let min_area = match max_depth {
-        Some(d) => MIN_AREA + 20.0 * (10.0 - (d.clamp(1, 10) as f64)),
+        Some(d) => {
+            let inv = 10.0 - (d.clamp(1, 10) as f64);
+            MIN_AREA + 20.0 * inv * inv
+        }
         None => MIN_AREA,
     };
 
@@ -161,7 +164,7 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64, max_depth: O
                 if n.kind() == Kind::Dir && !n.children().is_empty() {
                     let (inner, header) = content_rect(t.rect);
                     let next_depth = depth.saturating_add(1);
-                    let over_depth = max_depth.is_some_and(|m| next_depth > m);
+                    let over_depth = max_depth.is_some_and(|m| next_depth >= m);
                     if inner.w >= MIN_NEST && inner.h >= MIN_NEST && !over_depth {
                         tile.header = header;
                         let index = tiles.len() as u32;

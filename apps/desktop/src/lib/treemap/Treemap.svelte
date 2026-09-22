@@ -73,6 +73,43 @@
     setZoom(zoom * factor);
   }
 
+  /** Zooms to fit a specific tile on screen. Returns true if it doesn't make sense to zoom more. */
+  export function zoomToTile(f: Frame, i: number): boolean {
+    const { sx, sy } = scaleOf(f);
+    const r = f.rects;
+    const boxW = r[4 * i + 2] * sx;
+    const boxH = r[4 * i + 3] * sy;
+    if (boxW === 0 || boxH === 0) return false;
+    
+    // Since sx/sy are relative to the CURRENT unzoomed logical size,
+    // we want to scale up from the current zoom.
+    const factor = Math.min(width / boxW, height / boxH);
+    
+    // If it's already mostly filling the screen (e.g., taking up 80%+),
+    // it doesn't make sense to zoom more. Time to open a new page.
+    if (factor <= 1.25) {
+      return true;
+    }
+    
+    const nextZoom = Math.min(MAX_ZOOM, Math.max(1, zoom * factor));
+    
+    // If we can't zoom anymore because we hit MAX_ZOOM
+    if (Math.abs(nextZoom - zoom) < 0.01) {
+      return true;
+    }
+    
+    const absCx = r[4 * i] * sx + boxW / 2;
+    const absCy = r[4 * i + 1] * sy + boxH / 2;
+    
+    panX = (absCx / zoom) * nextZoom - width / 2;
+    panY = (absCy / zoom) * nextZoom - height / 2;
+    zoom = nextZoom;
+    clampPan();
+    onresize(width * zoom, height * zoom);
+    
+    return false;
+  }
+
   /** Height of the caption strip above an exported image, in CSS px. */
   const CAPTION = 34;
 
@@ -401,7 +438,12 @@
       return;
     }
     if (!onMap(e)) return; // the zoom controls have already handled it
-    if (e.button === 0 && frame && target >= 0) onopen(frame.node[target]);
+    if (e.button === 0 && frame && target >= 0) {
+      const shouldNavigate = zoomToTile(frame, target);
+      if (shouldNavigate) {
+        onopen(frame.node[target]);
+      }
+    }
   }
 
   function auxup(e: MouseEvent) {
