@@ -63,7 +63,7 @@ struct Running {
     view: Arc<Mutex<View>>,
 }
 
-#[derive(Clone, Copy, Deserialize)]
+#[derive(Clone, Deserialize)]
 struct ViewArg {
     folder: NodeId,
     width: f64,
@@ -73,10 +73,14 @@ struct ViewArg {
     /// Costs one pass over the tree the first time, and only on a finished scan.
     #[serde(default)]
     types: bool,
+    /// Folders the user zoomed into: drawn open whatever their depth, with
+    /// the level of detail counted from them (see `qs_view::layout_open`).
+    #[serde(default)]
+    open: Vec<NodeId>,
 }
 
-impl From<ViewArg> for View {
-    fn from(v: ViewArg) -> View {
+impl From<&ViewArg> for View {
+    fn from(v: &ViewArg) -> View {
         View {
             folder: v.folder,
             width: v.width,
@@ -170,7 +174,7 @@ async fn scan(
     session: State<'_, Session>,
 ) -> Result<Summary, String> {
     let cancel = Arc::new(AtomicBool::new(false));
-    let shared_view = Arc::new(Mutex::new(View::from(view)));
+    let shared_view = Arc::new(Mutex::new(View::from(&view)));
     let generation = {
         let mut inner = session.0.lock().unwrap();
         if let Some(old) = inner.scan.take() {
@@ -236,32 +240,95 @@ async fn layout(view: ViewArg, session: State<'_, Session>) -> Result<Response, 
         let mut inner = session.0.lock().unwrap();
         inner.folder = view.folder;
         if let Some(running) = &inner.scan {
-            *running.view.lock().unwrap() = view.into();
+            *running.view.lock().unwrap() = (&view).into();
             return Ok(Response::new(Vec::new()));
         }
         let tree = inner.tree.clone().ok_or("nothing scanned yet")?;
         (tree, (inner.generation, inner.edits), inner.types.clone())
     };
     let guard = tree.read().unwrap();
-    // An index that is already built is used even when this layout didn't ask
-    // for one; it is free, and the frame stays valid for every colour mode.
-    let (types, built) = match cached {
-        Some(types) => (Some(types), false),
-        None if view.types => (Some(Arc::new(TypeIndex::build(&guard))), true),
-        None => (None, false),
-    };
-    let frame = qs_view::frame_with(&guard, checked(&guard, view.into()), types.as_deref(), "");
+    let (types, built) = type_index(&guard, cached, view.types);
+    let frame = qs_view::frame_open(
+        &guard,
+        checked(&guard, (&view).into()),
+        types.as_deref(),
+        &view.open,
+        "",
+    );
     // The session is locked only once the tree's lock is let go: `reveal` and
     // the others take the two in the opposite order.
     drop(guard);
     if built {
-        // Kept only if the tree is still the one it was built from.
-        let mut inner = session.0.lock().unwrap();
-        if (inner.generation, inner.edits) == state {
-            inner.types = types;
-        }
+        keep_types(&session, state, types);
     }
     Ok(Response::new(frame))
+}
+
+/// A frame of `view.folder` at the zoom where the tile of `node` fills a
+/// window of `view.width` by `view.height` (less `margin` on every side),
+/// starting the search at `zoom` and never going past `max_zoom`. The frame's
+/// header says which zoom that was, and where the tile is (`focus`); the
+/// webview lands its camera there instead of guessing from the last layout.
+/// Empty while a scan runs, or if the folder has no tile.
+#[tauri::command]
+async fn focus(
+    view: ViewArg,
+    node: NodeId,
+    zoom: f64,
+    max_zoom: f64,
+    margin: f64,
+    session: State<'_, Session>,
+) -> Result<Response, String> {
+    let (tree, state, cached) = {
+        let mut inner = session.0.lock().unwrap();
+        if inner.scan.is_some() {
+            return Ok(Response::new(Vec::new()));
+        }
+        inner.folder = view.folder;
+        let tree = inner.tree.clone().ok_or("nothing scanned yet")?;
+        (tree, (inner.generation, inner.edits), inner.types.clone())
+    };
+    let guard = tree.read().unwrap();
+    let (types, built) = type_index(&guard, cached, view.types);
+    let spec = qs_view::FitSpec {
+        view: checked(&guard, (&view).into()),
+        types: types.as_deref(),
+        open: &view.open,
+        node,
+        margin,
+        from_zoom: zoom,
+        max_zoom,
+    };
+    let frame = qs_view::fit_frame(&guard, &spec).unwrap_or_default();
+    drop(guard);
+    if built {
+        keep_types(&session, state, types);
+    }
+    Ok(Response::new(frame))
+}
+
+/// The file-type index a layout uses: the one already built, even when this
+/// layout didn't ask for one (it is free, and the frame stays valid for every
+/// colour mode), or a new one if `wanted`. The flag says the index is new.
+fn type_index(
+    tree: &Tree,
+    cached: Option<Arc<TypeIndex>>,
+    wanted: bool,
+) -> (Option<Arc<TypeIndex>>, bool) {
+    match cached {
+        Some(types) => (Some(types), false),
+        None if wanted => (Some(Arc::new(TypeIndex::build(tree))), true),
+        None => (None, false),
+    }
+}
+
+/// Keeps a new type index, only if the tree is still the one it was built from
+/// (`state` is the session's generation and edit count then).
+fn keep_types(session: &Session, state: (u64, u64), types: Option<Arc<TypeIndex>>) {
+    let mut inner = session.0.lock().unwrap();
+    if (inner.generation, inner.edits) == state {
+        inner.types = types;
+    }
 }
 
 #[tauri::command]
@@ -557,6 +624,7 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             scan,
             layout,
+            focus,
             cancel_scan,
             export_png,
             reveal,

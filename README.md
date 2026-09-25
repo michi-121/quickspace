@@ -44,12 +44,14 @@ Implemented so far:
   account name and email addresses are replaced before anything is sent.
 - `crates/qs-cli`: a headless test harness.
 - `apps/desktop`: the Tauri 2 + Svelte 5 app. Scan a folder, watch the
-  treemap grow live, click folders to drill in (a layout of the in-memory
-  subtree, no rescan), breadcrumbs and Backspace to go back up, hover for
+  treemap grow live, click a folder to zoom onto it (its subfolders open up
+  inside it, on the same page) and click it again once it fills the window to
+  open it as a page of its own (a layout of the in-memory subtree, no
+  rescan), breadcrumbs and Backspace to go back up, hover for
   name, path and size. While a scan runs, folders not yet finished are
   striped and their totals read "so far", and colours stay put as sizes
   change. The footer says which scanner ran, and why, when the MFT wasn't
-  used. The **AI advice** panel asks a model what could be cleaned up, with
+  used. The **Analyse** panel asks a model what could be cleaned up, with
   Reveal, Show in treemap and Move to Recycle Bin (through the usual
   confirmation) on each recommendation. The user's own OpenRouter key is
   saved in the system credential store; the first analysis shows the exact

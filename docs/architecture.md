@@ -282,6 +282,19 @@ Implemented in `qs-scan/src/walker` (benchmarks: [benchmarks.md](benchmarks.md))
   0.5-5 ms in Rust and are 0.2-2.5 MB. Click to screen measured 6-17 ms
   (median 8 ms) in the release app. The GPU zoom transition is optional
   polish, not needed to feel instant.
+- **Zooming onto a folder:** a click on a folder that fills less than about
+  80% of the window zooms onto it instead (up to 8x, the layout is made that
+  much larger so small files get tiles of their own); a click on one that
+  already fills it opens it as a new page. A layout at another size isn't
+  the same picture scaled (padding and name strips are fixed pixels, and
+  which files are too small to draw depends on the size), so the `focus`
+  command lays the view out at a guessed zoom, measures the folder's real
+  tile, corrects the zoom and repeats (`qs_view::fit`, at most four passes),
+  and the camera then eases to the measured tile; nothing is aimed from the
+  previous layout. Folders zoomed into are sent as `open`: they are drawn
+  open past the level-of-detail limit and the levels inside them are counted
+  from them, so zooming into a folder shows its subfolders rather than a
+  larger solid block. Going back to 1x, or opening a page, forgets them.
 - **During a walk:** every progress report (10x/s) lays out the current
   view of the partial tree and streams it, so the treemap grows live like
   SpaceSniffer. Clicks during a walk retarget the next report (up to

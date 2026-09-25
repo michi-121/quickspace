@@ -10,6 +10,8 @@ export interface View {
   max_depth?: number;
   /** Ask for file types on folder and merged tiles too (needs a finished scan; costs one pass over the tree the first time). */
   types?: boolean;
+  /** Folders zoomed into: drawn open whatever their depth, with the level of detail counted from them. */
+  open?: number[];
 }
 
 /** Which scanner ran: the NTFS MFT reader or the folder walker, and why. */
@@ -56,6 +58,8 @@ export interface FrameHeader {
   crumbs: [number, string][];
   /** Present on frames sent while scanning. */
   scan?: ScanProgress;
+  /** Present on the reply to `focus`: the zoom it settled on and the folder's tile in this frame's pixels. */
+  focus?: { zoom: number; x: number; y: number; w: number; h: number };
 }
 
 export const Kind = { File: 0, Dir: 1, Link: 2, Other: 3, Rest: 4 } as const;
@@ -234,6 +238,22 @@ export function scan(path: string, view: View, onFrame: (frame: Frame) => void):
 /** A frame from the finished tree, or null while a scan runs (it arrives on the scan channel). */
 export async function layout(view: View): Promise<Frame | null> {
   return Frame.decode(await invoke('layout', { view }));
+}
+
+/**
+ * A frame of `view.folder` laid out at the zoom where the tile of `node` fills
+ * a window of `view.width` by `view.height`, less `margin` on every side. The
+ * search starts at `zoom` and stops at `maxZoom`; the frame's `header.focus`
+ * says where it ended up. Null while a scan runs, or if the folder has no tile.
+ */
+export async function focus(
+  view: View,
+  node: number,
+  zoom: number,
+  maxZoom: number,
+  margin: number,
+): Promise<Frame | null> {
+  return Frame.decode(await invoke('focus', { view, node, zoom, maxZoom, margin }));
 }
 
 /**

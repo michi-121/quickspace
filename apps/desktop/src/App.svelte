@@ -8,12 +8,14 @@
   import SettingsDialog from './lib/advisor/SettingsDialog.svelte';
   import {
     COLOR_MODES,
+    MAX_ZOOM,
     SIZE_RAMP_TICKS,
     categoryCss,
     categoryTotals,
     sizeRampCss,
     type ColorMode,
   } from './lib/treemap/renderer';
+  import type { FocusRequest } from './lib/treemap/camera';
 
   let frame = $state.raw<Frame | null>(null);
   let path = $state('');
@@ -56,11 +58,13 @@
     maxDepth = Math.min(10, maxDepth + 1);
     requestLayout();
   }
-  let view: ipc.View = { folder: 0, width: 0, height: 0 };
+  let view: ipc.View = { folder: 0, width: 0, height: 0, open: [] };
   let scanToken = 0;
   let inflight = false;
   let again = false;
   let navigatedAt = 0;
+  /** Bumped when a zoom onto a folder starts and when it lands, so a layout begun before either is dropped instead of replacing the frame that zoom made. */
+  let layoutSeq = 0;
 
   let crumbs = $derived(frame?.header.crumbs ?? []);
   /** The scanner running or last run; a walk can take over from a failed MFT scan mid-way. */
@@ -69,6 +73,47 @@
   let partial = $derived(frame !== null && (frame.header.flags & FLAG_SCANNING) !== 0);
   /** Legend rows: bytes per file type among the tiles actually drawn. */
   let typeTotals = $derived(frame && colorMode === 'type' ? categoryTotals(frame) : []);
+
+  /** The two colour modes that have a legend box, and how each is shown. The choice is remembered. */
+  type LegendId = 'type' | 'size';
+  interface LegendState {
+    /** Only the title row is shown. */
+    collapsed: boolean;
+    /** Not shown at all, until the Legend button brings it back. */
+    hidden: boolean;
+  }
+  const LEGENDS: Record<LegendId, string> = { type: 'File types', size: 'Size' };
+  const LEGEND_KEY = 'quickspace.legends';
+
+  function loadLegends(): Record<LegendId, LegendState> {
+    const saved: Partial<Record<LegendId, Partial<LegendState>>> = {};
+    try {
+      Object.assign(saved, JSON.parse(localStorage.getItem(LEGEND_KEY) ?? '{}'));
+    } catch {
+      // Blocked or unreadable storage: every legend starts open.
+    }
+    const read = (id: LegendId): LegendState => ({
+      collapsed: saved[id]?.collapsed === true,
+      hidden: saved[id]?.hidden === true,
+    });
+    return { type: read('type'), size: read('size') };
+  }
+
+  let legends = $state(loadLegends());
+  $effect(() => {
+    const json = JSON.stringify(legends);
+    try {
+      localStorage.setItem(LEGEND_KEY, json);
+    } catch {
+      // Not remembered this time.
+    }
+  });
+  /** The legend on screen for this colour mode, if it has anything to say. */
+  let legendId = $derived<LegendId | null>(
+    frame && frame.count > 0 && (colorMode === 'size' || (colorMode === 'type' && typeTotals.length > 0))
+      ? colorMode
+      : null,
+  );
 
   onMount(async () => {
     loadAdvisor();
@@ -96,7 +141,7 @@
     [analysis, deleted] = [null, []];
     [scanning, progress, summary, frame, timing] = [true, null, null, null, null];
     say('');
-    view = { ...view, folder: 0 };
+    view = { ...view, folder: 0, open: [] };
     try {
       const result = await ipc.scan(target, { ...view, max_depth: maxDepth }, (f) => {
         if (token === scanToken && scanning) {
@@ -124,9 +169,10 @@
       return;
     }
     inflight = true;
+    const seq = layoutSeq;
     try {
       const f = await ipc.layout({ ...view, max_depth: maxDepth, types: colorMode === 'type' });
-      if (f && !scanning) frame = f;
+      if (f && !scanning && seq === layoutSeq) frame = f;
     } catch {
       // Nothing scanned yet.
     }
@@ -148,9 +194,39 @@
     if (folder === view.folder) return;
     // A folder always opens whole; a zoom belongs to the folder it was made in.
     map?.resetZoom();
-    view = { ...view, folder };
+    view = { ...view, folder, open: [] };
     navigatedAt = performance.now();
     requestLayout();
+  }
+
+  /**
+   * Zooms onto a folder for the treemap: the frame laid out at the zoom where
+   * its tile fills the window, with the folder, and the ones it is inside that
+   * were zoomed into before, drawn open however deep they are. Sets the frame
+   * itself; null if it can't be worked out (a scan is running, or it failed).
+   */
+  async function focusOn(request: FocusRequest): Promise<Frame | null> {
+    if (scanning || !summary) return null;
+    const seq = ++layoutSeq;
+    const { node, ancestors } = request;
+    const open = [...(view.open ?? []).filter((n) => n !== node && ancestors.includes(n)), node];
+    let fitted: Frame | null = null;
+    try {
+      fitted = await ipc.focus(
+        { ...view, width: request.width, height: request.height, max_depth: maxDepth, types: colorMode === 'type', open },
+        node,
+        request.zoom,
+        MAX_ZOOM,
+        request.margin,
+      );
+    } catch {
+      // Falls back to a guess; the next layout fixes the picture.
+    }
+    if (!fitted || seq !== layoutSeq || scanning) return null;
+    layoutSeq++;
+    view = { ...view, width: fitted.header.width, height: fitted.header.height, open };
+    frame = fitted;
+    return fitted;
   }
 
   function up() {
@@ -163,8 +239,9 @@
     navigate(0);
   }
 
-  function resized(width: number, height: number) {
-    view = { ...view, width, height };
+  function resized(width: number, height: number, zoom: number) {
+    // Back at 1x nothing is zoomed into any more.
+    view = { ...view, width, height, open: zoom > 1 ? view.open : [] };
     requestLayout();
   }
 
@@ -311,7 +388,7 @@
       class:toggled={panelOpen}
       aria-pressed={panelOpen}
       title="Ask an AI model what could be cleaned up"
-      onclick={() => (panelOpen = !panelOpen)}>AI advice</button
+      onclick={() => (panelOpen = !panelOpen)}>Analyse</button
     >
   </header>
 
@@ -347,6 +424,18 @@
           </button>
         {/each}
       </div>
+      {#if legendId}
+        {@const id = legendId}
+        <div class="modes" role="group" aria-label="Legend">
+          <button
+            class="mode"
+            class:on={!legends[id].hidden}
+            aria-pressed={!legends[id].hidden}
+            title={legends[id].hidden ? 'Show the legend' : 'Hide the legend'}
+            onclick={() => (legends[id].hidden = !legends[id].hidden)}>Legend</button
+          >
+        </div>
+      {/if}
     </div>
   </nav>
 
@@ -362,30 +451,52 @@
       ondelete={askDelete}
       onup={up}
       onresize={resized}
+      onfocus={focusOn}
       onpaint={painted}
     />
 
-    {#if frame && frame.count > 0 && (colorMode === 'size' || (colorMode === 'type' && typeTotals.length > 0))}
-      <div
-        class="legend"
-        title={colorMode === 'size'
-          ? 'Covers the tiles on screen; items merged into a “small items” tile aren’t counted.'
-          : 'A file is coloured by its own type. A folder shown closed, or a tile of merged small items, is coloured by the type that makes up most of its space (Mixed if none reaches half). Covers the tiles on screen.'}
-      >
-        {#if colorMode === 'size'}
-          <div class="ramp" style:background={sizeRampCss()}></div>
-          <div class="ticks">
-            {#each SIZE_RAMP_TICKS as tick}<span>{bytes(tick)}</span>{/each}
+    {#if legendId && !legends[legendId].hidden}
+      {@const id = legendId}
+      <div class="legend">
+        <div class="head">
+          <button
+            class="fold"
+            aria-expanded={!legends[id].collapsed}
+            title={legends[id].collapsed ? 'Show the legend' : 'Fold the legend up to its title'}
+            onclick={() => (legends[id].collapsed = !legends[id].collapsed)}
+          >
+            <span class="caret">{legends[id].collapsed ? '▸' : '▾'}</span>{LEGENDS[id]}
+          </button>
+          <button
+            class="close"
+            title="Hide the legend (the Legend button beside the colour modes brings it back)"
+            aria-label="Hide the legend"
+            onclick={() => (legends[id].hidden = true)}>✕</button
+          >
+        </div>
+        {#if !legends[id].collapsed}
+          <div
+            class="body"
+            title={id === 'size'
+              ? 'Covers the tiles on screen; items merged into a “small items” tile aren’t counted.'
+              : 'A file is coloured by its own type. A folder shown closed, or a tile of merged small items, is coloured by the type that makes up most of its space (Mixed if none reaches half). Covers the tiles on screen.'}
+          >
+            {#if id === 'size'}
+              <div class="ramp" style:background={sizeRampCss()}></div>
+              <div class="ticks">
+                {#each SIZE_RAMP_TICKS as tick}<span>{bytes(tick)}</span>{/each}
+              </div>
+            {:else}
+              {#each typeTotals as row (row.category.id)}
+                <div class="row" title={row.category.hint || undefined}>
+                  <span class="swatch" style:background={categoryCss(row.category)}></span>
+                  <span class="label">{row.category.label}</span>
+                  <span class="amount">{bytes(row.bytes)}</span>
+                </div>
+                {#if row.detail}<div class="detail">{row.detail}</div>{/if}
+              {/each}
+            {/if}
           </div>
-        {:else}
-          {#each typeTotals as row (row.category.id)}
-            <div class="row" title={row.category.hint || undefined}>
-              <span class="swatch" style:background={categoryCss(row.category)}></span>
-              <span class="label">{row.category.label}</span>
-              <span class="amount">{bytes(row.bytes)}</span>
-            </div>
-            {#if row.detail}<div class="detail">{row.detail}</div>{/if}
-          {/each}
         {/if}
       </div>
     {/if}
@@ -651,8 +762,41 @@
     box-shadow: 0 6px 20px #0008;
     font-size: 11px;
     color: var(--muted);
-    cursor: help;
     font-variant-numeric: tabular-nums;
+  }
+  .legend .head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+  }
+  .legend .body {
+    margin-top: 5px;
+    cursor: help;
+  }
+  .legend .head button {
+    padding: 0 3px;
+    border: none;
+    border-radius: 3px;
+    background: none;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.6;
+  }
+  .legend .head button:hover:not(:disabled) {
+    background: #ffffff14;
+    color: var(--text);
+  }
+  .legend .head .fold {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    color: var(--text);
+    font-weight: 600;
+  }
+  .legend .caret {
+    width: 8px;
+    color: var(--muted);
   }
   .ramp {
     width: 210px;

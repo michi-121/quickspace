@@ -1,8 +1,18 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
-  import { FLAG_READ_ERROR, FLAG_SCANNING, type Frame, type Item, Kind } from '../ipc';
+  import { onMount, tick } from 'svelte';
+  import { FLAG_READ_ERROR, FLAG_SCANNING, type Frame, type Item, Kind, NO_PARENT } from '../ipc';
   import { bytes, count } from '../format';
   import { type ColorMode, MAX_ZOOM, Renderer, STRIPE_SPEED, type Viewport, describeType } from './renderer';
+  import {
+    type Camera,
+    type FocusRequest,
+    between,
+    centreOn,
+    easeOut,
+    glideMs,
+    marginFor,
+    planClick,
+  } from './camera';
 
   interface Props {
     frame: Frame | null;
@@ -18,8 +28,15 @@
     ondelete?: (item: Item) => void;
     /** Mouse back button. */
     onup: () => void;
-    /** The size to lay the folder out for: the viewport times the zoom. */
-    onresize: (width: number, height: number) => void;
+    /** The size to lay the folder out for: the viewport times the zoom, which comes as well. */
+    onresize: (width: number, height: number, zoom: number) => void;
+    /**
+     * A folder was clicked and there's room to zoom onto it. Should resolve with
+     * the frame laid out at the zoom that fits it (its `header.focus` says where
+     * the folder is in it) once that frame is the one being shown, or with
+     * null if that can't be worked out, in which case the zoom is a guess.
+     */
+    onfocus?: (request: FocusRequest) => Promise<Frame | null>;
     /** A frame reached the screen. */
     onpaint?: (frame: Frame) => void;
   }
@@ -32,6 +49,7 @@
     ondelete,
     onup,
     onresize,
+    onfocus,
     onpaint,
   }: Props = $props();
 
@@ -63,8 +81,12 @@
     return zoom > 1;
   }
 
+  /** Bumped when the map is reset, so a zoom onto a folder that was waiting for its layout doesn't land in the new view. */
+  let epoch = 0;
+
   /** Back to the whole folder at 1x. */
   export function resetZoom() {
+    epoch++;
     setZoom(1);
   }
 
@@ -73,41 +95,130 @@
     setZoom(zoom * factor);
   }
 
-  /** Zooms to fit a specific tile on screen. Returns true if it doesn't make sense to zoom more. */
-  export function zoomToTile(f: Frame, i: number): boolean {
+  /** Set from the click on a folder until its zoom has landed; further clicks wait. */
+  let zooming = false;
+
+  /**
+   * A click on a folder tile: open it as a page if it already fills the window,
+   * otherwise zoom onto it, the folder centred with a margin around it.
+   *
+   * Where the folder ends up can't be worked out here. A layout at another
+   * zoom isn't the same picture larger (padding and name strips are fixed
+   * pixels, and which files are too small to draw depends on the size), so a
+   * camera aimed with the current frame lands somewhere else once the new
+   * layout arrives. So the layout is fetched first, for the folder to be
+   * measured in it, and only then does the camera glide there.
+   */
+  async function zoomInto(f: Frame, tile: number) {
+    if (zooming) return;
     const { sx, sy } = scaleOf(f);
     const r = f.rects;
-    const boxW = r[4 * i + 2] * sx;
-    const boxH = r[4 * i + 3] * sy;
-    if (boxW === 0 || boxH === 0) return false;
-    
-    // Since sx/sy are relative to the CURRENT unzoomed logical size,
-    // we want to scale up from the current zoom.
-    const factor = Math.min(width / boxW, height / boxH);
-    
-    // If it's already mostly filling the screen (e.g., taking up 80%+),
-    // it doesn't make sense to zoom more. Time to open a new page.
-    if (factor <= 1.25) {
-      return true;
+    const plan = planClick(r[4 * tile + 2] * sx, r[4 * tile + 3] * sy, zoom, width, height, MAX_ZOOM);
+    if (!plan) return;
+    const node = f.node[tile];
+    if (plan.open) return onopen(node);
+
+    zooming = true;
+    const mine = epoch;
+    try {
+      const request: FocusRequest = {
+        node,
+        zoom: plan.guess,
+        width,
+        height,
+        margin: marginFor(width, height),
+        ancestors: ancestorsOf(f, tile),
+      };
+      const fitted = await onfocus?.(request);
+      if (mine !== epoch) return;
+      if (fitted?.header.focus) {
+        // The new frame is already set; let it reach the renderer before the camera moves.
+        await tick();
+        await glideTo(fitted.header.focus);
+      } else {
+        guessZoom(f, tile, plan.guess);
+      }
+    } finally {
+      zooming = false;
     }
-    
-    const nextZoom = Math.min(MAX_ZOOM, Math.max(1, zoom * factor));
-    
-    // If we can't zoom anymore because we hit MAX_ZOOM
-    if (Math.abs(nextZoom - zoom) < 0.01) {
-      return true;
+  }
+
+  /** The nodes of the folders around tile `i`, outermost last. */
+  function ancestorsOf(f: Frame, i: number): number[] {
+    const out: number[] = [];
+    for (let t = f.parent[i]; t !== NO_PARENT; t = f.parent[t]) out.push(f.node[t]);
+    return out;
+  }
+
+  /**
+   * Zooms towards a tile by scaling the frame on screen, for when the exact
+   * layout isn't available (the scan is still running). The tile ends up
+   * roughly centred, and moves a little when the new layout arrives.
+   */
+  function guessZoom(f: Frame, i: number, next: number) {
+    const { sx, sy } = scaleOf(f);
+    const r = f.rects;
+    const k = next / zoom;
+    const cx = (r[4 * i] + r[4 * i + 2] / 2) * sx * k;
+    const cy = (r[4 * i + 1] + r[4 * i + 3] / 2) * sy * k;
+    stopGlide();
+    setCamera(clamped({ zoom: next, x: cx - width / 2, y: cy - height / 2 }));
+    onresize(width * zoom, height * zoom, zoom);
+  }
+
+  /** The animation frame of a glide under way, and what ends it early. */
+  let gliding = 0;
+  let endGlide: (() => void) | null = null;
+
+  /** Stops a glide under way, leaving the camera where it is. */
+  function stopGlide() {
+    if (gliding) cancelAnimationFrame(gliding);
+    gliding = 0;
+    endGlide?.();
+    endGlide = null;
+  }
+
+  /**
+   * Moves the camera to where `focus` (a folder's tile in the frame on screen,
+   * laid out for `focus.zoom`) is centred and, being at that zoom, needs no
+   * new layout. Resolves when it arrives, or when something else takes over.
+   */
+  function glideTo(focus: { zoom: number; x: number; y: number; w: number; h: number }): Promise<void> {
+    stopGlide();
+    const from: Camera = { zoom, x: panX, y: panY };
+    const to = clamped(centreOn(focus, focus.zoom, width, height));
+    if (still) {
+      setCamera(to);
+      settle();
+      return Promise.resolve();
     }
-    
-    const absCx = r[4 * i] * sx + boxW / 2;
-    const absCy = r[4 * i + 1] * sy + boxH / 2;
-    
-    panX = (absCx / zoom) * nextZoom - width / 2;
-    panY = (absCy / zoom) * nextZoom - height / 2;
-    zoom = nextZoom;
-    clampPan();
-    onresize(width * zoom, height * zoom);
-    
-    return false;
+    const started = performance.now();
+    const ms = glideMs(from, to);
+    return new Promise((resolve) => {
+      endGlide = resolve;
+      // Writing the camera repaints: the paint effect reads zoom and pan.
+      const step = (now: number) => {
+        const t = Math.min(1, (now - started) / ms);
+        setCamera(between(from, to, easeOut(t), width, height));
+        if (t < 1) {
+          gliding = requestAnimationFrame(step);
+        } else {
+          [gliding, endGlide] = [0, null];
+          settle();
+          resolve();
+        }
+      };
+      gliding = requestAnimationFrame(step);
+    });
+  }
+
+  /** After the camera lands: if the frame on screen isn't laid out for this zoom (the window was resized meanwhile), ask for one that is. */
+  function settle() {
+    if (frame && Math.abs(frame.header.width - width * zoom) > 1) onresize(width * zoom, height * zoom, zoom);
+  }
+
+  function setCamera(c: Camera) {
+    [zoom, panX, panY] = [c.zoom, c.x, c.y];
   }
 
   /** Height of the caption strip above an exported image, in CSS px. */
@@ -155,17 +266,31 @@
   function setZoom(next: number, fx = width / 2, fy = height / 2) {
     next = Math.min(MAX_ZOOM, Math.max(1, next));
     if (next === zoom) return;
+    stopGlide();
     const k = next / zoom;
     [panX, panY] = [(panX + fx) * k - fx, (panY + fy) * k - fy];
     zoom = next;
     clampPan();
-    onresize(width * zoom, height * zoom);
+    onresize(width * zoom, height * zoom, zoom);
   }
 
-  /** Keeps the scroll position inside the map; at zoom 1 there is nowhere to scroll. */
+  /** How far the window may run past the edge of a zoomed map, so a folder against the edge can still be centred. */
+  const EDGE = 24;
+
+  /** `c` moved back inside the map; at zoom 1 there is nowhere to scroll. */
+  function clamped(c: Camera): Camera {
+    const slack = c.zoom > 1 ? EDGE : 0;
+    return {
+      zoom: c.zoom,
+      x: Math.min(Math.max(c.x, -slack), Math.max(0, width * (c.zoom - 1)) + slack),
+      y: Math.min(Math.max(c.y, -slack), Math.max(0, height * (c.zoom - 1)) + slack),
+    };
+  }
+
+  /** Keeps the scroll position inside the map. */
   function clampPan() {
-    panX = Math.min(Math.max(panX, 0), Math.max(0, width * (zoom - 1)));
-    panY = Math.min(Math.max(panY, 0), Math.max(0, height * (zoom - 1)));
+    const c = clamped({ zoom, x: panX, y: panY });
+    [panX, panY] = [c.x, c.y];
   }
 
   /** The part of the zoomed map on screen, for the renderer and the transforms. */
@@ -192,7 +317,7 @@
       }
       clampPan();
       paint(frame);
-      onresize(width * zoom, height * zoom);
+      onresize(width * zoom, height * zoom, zoom);
     });
     observer.observe(host);
     // Not through `onwheel`: the zoom has to be able to cancel the default.
@@ -396,6 +521,7 @@
     if (!onMap(e)) return;
     // At 1x the whole map is on screen, so a left press is only ever a click.
     if (e.button !== 0 || zoom === 1) return;
+    stopGlide();
     dragFrom = { x: e.clientX, y: e.clientY };
     panned = false;
     host.setPointerCapture(e.pointerId);
@@ -444,12 +570,7 @@
       return;
     }
     if (!onMap(e)) return; // the zoom controls have already handled it
-    if (e.button === 0 && frame && target >= 0) {
-      const shouldNavigate = zoomToTile(frame, target);
-      if (shouldNavigate) {
-        onopen(frame.node[target]);
-      }
-    }
+    if (e.button === 0 && frame && target >= 0) zoomInto(frame, target);
   }
 
   function auxup(e: MouseEvent) {

@@ -139,12 +139,35 @@ pub fn layout_with(
     max_depth: Option<u8>,
     types: Option<&TypeIndex>,
 ) -> Vec<Tile> {
+    layout_open(tree, folder, width, height, max_depth, types, &[])
+}
+
+/// [`layout_with`], with the folders in `open` drawn open whatever their depth.
+///
+/// `max_depth` counts levels of tiles from the view folder, so a folder at the
+/// limit is drawn closed however large it gets, and zooming into it only makes
+/// a bigger solid block. A folder in `open` (one the user zoomed into) is
+/// opened anyway, and the levels inside it are counted from it: zooming into a
+/// folder shows `max_depth` levels of what it holds. [`Tile::depth`] stays the
+/// depth below the view folder.
+pub fn layout_open(
+    tree: &Tree,
+    folder: NodeId,
+    width: f64,
+    height: f64,
+    max_depth: Option<u8>,
+    types: Option<&TypeIndex>,
+    open: &[NodeId],
+) -> Vec<Tile> {
     let mut tiles = Vec::new();
     if folder as usize >= tree.len() {
         return tiles;
     }
     let viewport = Rect::new(0.0, 0.0, width, height);
-    let mut queue = VecDeque::from([(NO_PARENT, folder, viewport, 0u8)]);
+    // (parent tile, folder, its inside, depth and level of its children).
+    // The level is what `max_depth` limits: the depth, restarted at 0 below
+    // each folder in `open`.
+    let mut queue = VecDeque::from([(NO_PARENT, folder, viewport, 0u8, 0u8)]);
     // (size, child); None stands for the merged small children.
     let mut items: Vec<(u64, Option<NodeId>)> = Vec::new();
     let min_area = match max_depth {
@@ -155,7 +178,7 @@ pub fn layout_with(
         None => MIN_AREA,
     };
 
-    while let Some((parent, dir, bounds, depth)) = queue.pop_front() {
+    while let Some((parent, dir, bounds, depth, level)) = queue.pop_front() {
         let d = tree.node(dir);
         // Children smaller than this would get under min_area pixels.
         let cutoff = d.alloc() as f64 * min_area / bounds.area();
@@ -232,11 +255,13 @@ pub fn layout_with(
                 if n.kind() == Kind::Dir && !n.children().is_empty() {
                     let (inner, header) = content_rect(t.rect);
                     let next_depth = depth.saturating_add(1);
-                    let over_depth = max_depth.is_some_and(|m| next_depth >= m);
+                    let forced = open.contains(&c);
+                    let next_level = if forced { 0 } else { level.saturating_add(1) };
+                    let over_depth = !forced && max_depth.is_some_and(|m| next_level >= m);
                     if inner.w >= MIN_NEST && inner.h >= MIN_NEST && !over_depth {
                         tile.header = header;
                         let index = tiles.len() as u32;
-                        queue.push_back((index, c, inner, next_depth));
+                        queue.push_back((index, c, inner, next_depth, next_level));
                     }
                 }
             }
@@ -262,17 +287,143 @@ pub fn frame(tree: &Tree, view: View, extra: &str) -> Vec<u8> {
 
 /// [`frame`], with folder and merged-tile types from `types` (see [`layout_with`]).
 pub fn frame_with(tree: &Tree, view: View, types: Option<&TypeIndex>, extra: &str) -> Vec<u8> {
+    frame_open(tree, view, types, &[], extra)
+}
+
+/// [`frame_with`], with the folders in `open` drawn open (see [`layout_open`]).
+pub fn frame_open(
+    tree: &Tree,
+    view: View,
+    types: Option<&TypeIndex>,
+    open: &[NodeId],
+    extra: &str,
+) -> Vec<u8> {
     let start = Instant::now();
-    let tiles = layout_with(
+    let tiles = layout_open(
         tree,
         view.folder,
         view.width,
         view.height,
         view.max_depth,
         types,
+        open,
     );
     let micros = start.elapsed().as_micros() as u64;
     encode(tree, view, &tiles, micros, extra)
+}
+
+/// Layout passes [`fit`] makes at most.
+const FIT_PASSES: usize = 4;
+/// [`fit`] settles once the tile fills at least this much of the room inside the margin.
+const FIT_MIN_FILL: f64 = 0.9;
+/// What a pass that missed aims for, a little under a full fit, so the next lands in range.
+const FIT_AIM: f64 = 0.95;
+
+/// What to fit: one folder's tile, in a window.
+pub struct FitSpec<'a> {
+    /// The folder the layout is of, and the window at 1x: its width and height.
+    pub view: View,
+    pub types: Option<&'a TypeIndex>,
+    /// Folders drawn open, which must include `node` if it is at the depth limit.
+    pub open: &'a [NodeId],
+    /// The folder whose tile should fill the window.
+    pub node: NodeId,
+    /// Space to leave free on every side, in pixels.
+    pub margin: f64,
+    /// A first guess at the zoom.
+    pub from_zoom: f64,
+    pub max_zoom: f64,
+}
+
+/// A layout of `spec.view.folder` at the zoom where a folder's tile fills the window.
+pub struct Fit {
+    /// The layout is `zoom` times the window's size.
+    pub zoom: f64,
+    /// The tile of `spec.node` in that layout, in the same pixels.
+    pub rect: Rect,
+    pub tiles: Vec<Tile>,
+    /// Layout time over all passes.
+    pub layout_us: u64,
+}
+
+/// Finds the zoom at which the tile of `spec.node` fills the window (inside
+/// the margin), and the layout at that zoom.
+///
+/// The tile can't be worked out from a smaller layout: padding and name
+/// strips are fixed pixels, and which files are too small to draw depends on
+/// the size, so a folder comes out somewhere else, and a different shape, at
+/// another zoom. So this lays out at a guess, measures where the tile really
+/// is, corrects the zoom, and repeats until it is close. Settles at
+/// [`FIT_MIN_FILL`] to a full fit; at `max_zoom` it can be smaller than that.
+/// `None` if the folder has no tile.
+pub fn fit(tree: &Tree, spec: &FitSpec) -> Option<Fit> {
+    let View {
+        folder,
+        width,
+        height,
+        max_depth,
+    } = spec.view;
+    let max_zoom = spec.max_zoom.max(1.0);
+    let room_w = (width - 2.0 * spec.margin).max(1.0);
+    let room_h = (height - 2.0 * spec.margin).max(1.0);
+    let mut zoom = spec.from_zoom.clamp(1.0, max_zoom);
+    let start = Instant::now();
+    let mut best = None;
+    for pass in 0..FIT_PASSES {
+        let tiles = layout_open(
+            tree,
+            folder,
+            width * zoom,
+            height * zoom,
+            max_depth,
+            spec.types,
+            spec.open,
+        );
+        // A pass that lost the tile (the layout hit its size limit) keeps the last one that had it.
+        let Some(tile) = tiles
+            .iter()
+            .find(|t| t.node == spec.node && t.kind == TileKind::Dir)
+        else {
+            break;
+        };
+        let rect = tile.rect;
+        let fill = (rect.w / room_w).max(rect.h / room_h);
+        let next = (zoom * FIT_AIM / fill).clamp(1.0, max_zoom);
+        let settled = (FIT_MIN_FILL..=1.0).contains(&fill);
+        best = Some((zoom, rect, tiles));
+        if settled || pass + 1 == FIT_PASSES || (next - zoom).abs() < 1e-3 * zoom {
+            break;
+        }
+        zoom = next;
+    }
+    let (zoom, rect, tiles) = best?;
+    Some(Fit {
+        zoom,
+        rect,
+        tiles,
+        layout_us: start.elapsed().as_micros() as u64,
+    })
+}
+
+/// [`fit`], encoded as a frame of the layout at the fitted zoom. Its header
+/// gains `focus`: the `zoom`, and the tile's `x`, `y`, `w` and `h` in the
+/// frame's pixels.
+pub fn fit_frame(tree: &Tree, spec: &FitSpec) -> Option<Vec<u8>> {
+    let fit = fit(tree, spec)?;
+    let mut extra = String::from("\"focus\":{\"zoom\":");
+    json_num(&mut extra, fit.zoom);
+    let Rect { x, y, w, h } = fit.rect;
+    for (key, v) in [("x", x), ("y", y), ("w", w), ("h", h)] {
+        let _ = write!(extra, ",\"{key}\":");
+        json_num(&mut extra, v);
+    }
+    extra.push('}');
+    let view = View {
+        width: spec.view.width * fit.zoom,
+        height: spec.view.height * fit.zoom,
+        ..spec.view
+    };
+    Some(encode(tree, view, &fit.tiles, fit.layout_us, &extra))
 }
 
 /// Frame magic, "QSV2".
@@ -837,5 +988,185 @@ mod tests {
         let mut s = String::new();
         json_str(&mut s, "a\"b\\c\n</script>日本");
         assert_eq!(s, r#""a\"b\\c\u000a</script>日本""#);
+    }
+
+    /// a/b/c/d/e/f/{x, y}: six folders deep, one chain.
+    fn chain() -> Tree {
+        let mut inner = vec![file("x", 600_000), file("y", 400_000)];
+        for name in ["f", "e", "d", "c", "b", "a"] {
+            inner = vec![dir(name, inner)];
+        }
+        build(inner)
+    }
+
+    fn has_child_tiles(tree: &Tree, tiles: &[Tile], folder: NodeId) -> bool {
+        tiles.iter().any(|t| tree.parent(t.node) == Some(folder))
+    }
+
+    #[test]
+    fn a_folder_at_the_depth_limit_stays_closed_unless_it_is_open() {
+        let tree = chain();
+        let [c, f] =
+            [&["a", "b", "c"][..], &["a", "b", "c", "d", "e", "f"][..]].map(|p| find(&tree, p));
+        let x = find(&tree, &["a", "b", "c", "d", "e", "f", "x"]);
+
+        // Levels 0, 1 and 2 are a, b and c; c's contents are the fourth level.
+        let closed = layout_open(&tree, ROOT, 900.0, 700.0, Some(3), None, &[]);
+        assert!(!has_child_tiles(&tree, &closed, c), "{closed:?}");
+
+        // Open, c shows three levels of its own (d, e, f), so f is the closed one.
+        let opened = layout_open(&tree, ROOT, 900.0, 700.0, Some(3), None, &[c]);
+        assert!(has_child_tiles(&tree, &opened, c));
+        assert!(has_child_tiles(&tree, &opened, tree.parent(f).unwrap()));
+        assert!(
+            !has_child_tiles(&tree, &opened, f),
+            "counted from c, f is at the limit"
+        );
+        assert!(!opened.iter().any(|t| t.node == x));
+
+        // Opening f as well shows what it holds. Tile depth stays the depth below the view.
+        let both = layout_open(&tree, ROOT, 900.0, 700.0, Some(3), None, &[c, f]);
+        let tile = both.iter().find(|t| t.node == x).expect("x is drawn");
+        assert_eq!(tile.depth, 6);
+    }
+
+    #[test]
+    fn opening_a_folder_leaves_the_rest_of_the_layout_alone() {
+        let tree = sample();
+        let big = find(&tree, &["big"]);
+        let plain = layout(&tree, ROOT, 900.0, 700.0, Some(3));
+        let open = layout_open(&tree, ROOT, 900.0, 700.0, Some(3), None, &[big]);
+        assert_eq!(plain.len(), open.len());
+        for (p, o) in plain.iter().zip(&open) {
+            assert_eq!((p.node, p.kind, p.depth), (o.node, o.kind, o.depth));
+            assert_eq!((p.rect.x, p.rect.w), (o.rect.x, o.rect.w));
+        }
+    }
+
+    /// 6 folders of 5 of 6 of 25 files of pseudo-random sizes.
+    fn wide() -> Tree {
+        let mut seed = 12345u64;
+        let mut size = move || {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (seed >> 33) % 90_000 + 1_000
+        };
+        let top = (0..6)
+            .map(|a| {
+                let mid = (0..5)
+                    .map(|b| {
+                        let low = (0..6)
+                            .map(|c| {
+                                let files = (0..25)
+                                    .map(|f| file(&format!("f{f}"), size() * (c + 1)))
+                                    .collect();
+                                dir(&format!("c{c}"), files)
+                            })
+                            .collect();
+                        dir(&format!("b{b}"), low)
+                    })
+                    .collect();
+                dir(&format!("a{a}"), mid)
+            })
+            .collect();
+        build(top)
+    }
+
+    fn spec<'a>(tree: &Tree, path: &[&str], open: &'a [NodeId], from_zoom: f64) -> FitSpec<'a> {
+        FitSpec {
+            view: View {
+                folder: ROOT,
+                width: 1400.0,
+                height: 800.0,
+                max_depth: Some(3),
+            },
+            types: None,
+            open,
+            node: find(tree, path),
+            margin: 24.0,
+            from_zoom,
+            max_zoom: 8.0,
+        }
+    }
+
+    #[test]
+    fn a_folder_moves_and_changes_shape_when_the_layout_is_resized() {
+        // Why `fit` measures instead of scaling: the guess from the 1x layout misses.
+        let tree = wide();
+        let id = find(&tree, &["a2", "b3"]);
+        let at = |k: f64| {
+            let tiles = layout(&tree, ROOT, 1400.0 * k, 800.0 * k, Some(3));
+            tiles.iter().find(|t| t.node == id).unwrap().rect
+        };
+        let (one, two) = (at(1.0), at(2.0));
+        let guessed = (one.w * 2.0, one.h * 2.0);
+        assert!(
+            (two.w - guessed.0).abs() > 20.0 || (two.h - guessed.1).abs() > 20.0,
+            "{one:?} {two:?}"
+        );
+    }
+
+    #[test]
+    fn fit_lands_the_folder_inside_the_window_whatever_the_guess() {
+        let tree = wide();
+        for path in [&["a2"][..], &["a2", "b3"][..], &["a5", "b0", "c4"][..]] {
+            let node = find(&tree, path);
+            for guess in [1.0, 2.7, 8.0] {
+                let open = [node];
+                let s = spec(&tree, path, &open, guess);
+                let fit = fit(&tree, &s).expect("the folder has a tile");
+                let (room_w, room_h) = (1400.0 - 48.0, 800.0 - 48.0);
+                let fill = (fit.rect.w / room_w).max(fit.rect.h / room_h);
+                assert!(
+                    fit.zoom >= 1.0 && fit.zoom <= 8.0,
+                    "{path:?} {guess}: {}",
+                    fit.zoom
+                );
+                // At the zoom limit a small folder can't fill the window; otherwise it does.
+                if fit.zoom < 8.0 {
+                    assert!(
+                        (0.85..=1.05).contains(&fill),
+                        "{path:?} from {guess}: fill {fill}"
+                    );
+                } else {
+                    assert!(fill <= 1.05, "{path:?} from {guess}: fill {fill}");
+                }
+                // The rectangle is the tile of the returned layout, not of an earlier pass.
+                let tile = fit
+                    .tiles
+                    .iter()
+                    .find(|t| t.node == node && t.kind == TileKind::Dir);
+                assert_eq!(tile.unwrap().rect.x, fit.rect.x);
+            }
+        }
+    }
+
+    #[test]
+    fn fit_frames_name_the_tile_and_the_layout_size() {
+        let tree = wide();
+        let node = find(&tree, &["a2", "b3", "c4"]);
+        let open = [node];
+        let s = spec(&tree, &["a2", "b3", "c4"], &open, 3.0);
+        let fit = fit(&tree, &s).unwrap();
+        let bytes = fit_frame(&tree, &s).unwrap();
+        let (header, _) = split_header(&bytes);
+        assert!(
+            header.contains(&format!("\"width\":{}", 1400.0 * fit.zoom)),
+            "{header}"
+        );
+        assert!(header.contains("\"focus\":{\"zoom\":"), "{header}");
+        assert!(
+            header.contains(&format!("\"x\":{}", fit.rect.x)),
+            "{header}"
+        );
+        assert!(header.ends_with("}}"), "{header}");
+
+        // A folder that isn't in the layout has no fit.
+        let missing = FitSpec {
+            node: tree.len() as u32,
+            ..spec(&tree, &["a2"], &[], 1.0)
+        };
+        assert!(fit_frame(&tree, &missing).is_none());
     }
 }
