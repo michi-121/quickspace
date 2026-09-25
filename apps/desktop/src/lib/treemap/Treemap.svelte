@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { FLAG_READ_ERROR, FLAG_SCANNING, type Frame, type Item, Kind } from '../ipc';
   import { bytes, count } from '../format';
-  import { type ColorMode, MAX_ZOOM, Renderer, STRIPE_SPEED, type Viewport } from './renderer';
+  import { type ColorMode, MAX_ZOOM, Renderer, STRIPE_SPEED, type Viewport, describeType } from './renderer';
 
   interface Props {
     frame: Frame | null;
@@ -320,6 +320,10 @@
       lines.push(kind === Kind.Rest ? 'Some are still being scanned' : 'Still being scanned; size so far');
     }
     if (f.flags(i) & FLAG_READ_ERROR) lines.push("Some contents couldn't be read; size is a lower bound");
+    if (mode === 'type') {
+      const type = describeType(f, i);
+      if (type) lines.push(type);
+    }
     return {
       name: kind === Kind.Rest ? `${count(f.items[i])} smaller items` : f.name(i),
       path: f.path(i),
@@ -375,12 +379,14 @@
   }
 
   /** Runs `act` on the menu's tile, then closes the menu. The click stops
-   *  here: the menu sits over the tiles, and must not also open one. */
-  function choose(e: MouseEvent, act: (node: number) => void) {
+   *  here: the menu sits over the tiles, and must not also open one.
+   *  `act` gets the tile as well as its node, because the menu (and anything
+   *  the template derived from it) is gone by the time `act` runs. */
+  function choose(e: MouseEvent, act: (node: number, tile: number) => void) {
     e.stopPropagation();
     const m = menu;
     menu = null;
-    if (m && frame) act(frame.node[m.tile]);
+    if (m && frame) act(frame.node[m.tile], m.tile);
   }
 
   /** Where the pointer was at the last pan step, in client px. */
@@ -509,8 +515,7 @@
       <!-- Not offered for a merged tile: its node is the folder holding the
            items, so deleting it would take far more than the tile stands for. -->
       {#if frame.kind(menu.tile) !== Kind.Rest}
-        {@const tile = menu.tile}
-        <button class="danger" role="menuitem" onclick={(e) => choose(e, () => ondelete?.(itemAt(tile)))}>
+        <button class="danger" role="menuitem" onclick={(e) => choose(e, (_, tile) => ondelete?.(itemAt(tile)))}>
           Move to Recycle Bin…
         </button>
       {/if}

@@ -17,7 +17,9 @@ scanning architecture and tech stack proposal.
 ## Status
 
 Implemented so far:
-- `crates/qs-model`: the flat in-memory tree.
+- `crates/qs-model`: the flat in-memory tree, and the one table of file types
+  (by extension, or by the cache or `.git` folder a file sits in) that the
+  treemap's colours and the advisor share.
 - `crates/qs-scan`: the parallel walker, plus the choice between scanners.
   Windows uses a fast path through the NT directory APIs; Linux and macOS
   use a `std::fs` baseline.
@@ -30,6 +32,16 @@ Implemented so far:
   out; no file system or UI code).
 - `crates/qs-view`: the nested treemap of one folder, pruned to screen size
   and packed as a binary frame for the UI.
+- `crates/qs-advisor`: cleanup advice from a model on
+  [OpenRouter](https://openrouter.ai). It boils a scanned tree down to a
+  digest of a few hundred numbered items (largest folders and files, names
+  that match known reclaimable patterns such as caches, `node_modules` and
+  temp folders, possible duplicates, file ages, and for each folder what kinds
+  of file it holds and its biggest entries), sends it as a structured-output
+  request, and holds
+  the answer to the digest: the model names items by id, protected system paths
+  can't be recommended for deletion, and unusable answers are errors. The
+  account name and email addresses are replaced before anything is sent.
 - `crates/qs-cli`: a headless test harness.
 - `apps/desktop`: the Tauri 2 + Svelte 5 app. Scan a folder, watch the
   treemap grow live, click folders to drill in (a layout of the in-memory
@@ -37,7 +49,11 @@ Implemented so far:
   name, path and size. While a scan runs, folders not yet finished are
   striped and their totals read "so far", and colours stay put as sizes
   change. The footer says which scanner ran, and why, when the MFT wasn't
-  used. Verified on Windows so far.
+  used. The **AI advice** panel asks a model what could be cleaned up, with
+  Reveal, Show in treemap and Move to Recycle Bin (through the usual
+  confirmation) on each recommendation. The user's own OpenRouter key is
+  saved in the system credential store; the first analysis shows the exact
+  text that will be sent and asks. Verified on Windows so far.
 
 Not started: the elevated helper process (today an MFT scan needs the whole
 app to run as administrator), skipping unused MFT records via `$MFT:$BITMAP`,
@@ -52,6 +68,8 @@ cargo run --release -p qs-cli -- C:\ --walk -n 0   # walk only, to compare
 cargo run --release -p qs-cli -- C:\ -n 0 --layout 1920x1080   # time treemap frames
 cargo run --release -p qs-cli -- --help
 cargo run -p qs-treemap --example render -- --open   # treemap layout preview page
+cargo run --release -p qs-advisor --example digest -- C:\Users --redact   # what the advisor would send
+cargo test -p qs-advisor --test live -- --ignored    # real OpenRouter checks (network, no key)
 ```
 
 The desktop app needs Node.js 20+ and the

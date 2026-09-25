@@ -6,6 +6,7 @@ members = [
     "crates/qs-scan",
     "crates/qs-treemap",
     "crates/qs-view",
+    "crates/qs-advisor",
     "crates/qs-cli",
     "apps/desktop/src-tauri",
 ]
@@ -21,6 +22,7 @@ qs-ntfs = { path = "crates/qs-ntfs" }
 qs-scan = { path = "crates/qs-scan" }
 qs-treemap = { path = "crates/qs-treemap" }
 qs-view = { path = "crates/qs-view" }
+qs-advisor = { path = "crates/qs-advisor" }
 crossbeam-channel = "0.5.15"
 crossbeam-deque = "0.8.6"
 windows-sys = "0.61.2"

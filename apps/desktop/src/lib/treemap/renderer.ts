@@ -305,119 +305,150 @@ export function sizeColor(t: number): [number, number, number] {
 }
 
 export interface Category {
+  /** The id Rust sends in a frame's `header.types` (`qs_model::filetype::TYPES`). */
   id: string;
   label: string;
+  /** What the colour means, for the legend's tooltip. */
+  hint: string;
   /** Hue and saturation; files and folders differ only in lightness. */
   h: number;
   s: number;
 }
 
-/** The last entry is the fallback and must stay last; `categoryOf` returns its index. */
+/**
+ * How each file type is drawn. Which extension belongs to which type is
+ * decided in Rust, once, for the treemap and the AI advice alike; the frame
+ * says which type each tile is, and this table only says how it looks.
+ */
 export const CATEGORIES: Category[] = [
-  { id: 'video', label: 'Video', h: 278, s: 0.5 },
-  { id: 'image', label: 'Images', h: 322, s: 0.52 },
-  { id: 'audio', label: 'Audio', h: 192, s: 0.55 },
-  { id: 'archive', label: 'Archives', h: 42, s: 0.62 },
-  { id: 'disk', label: 'Disk & VM images', h: 20, s: 0.6 },
-  { id: 'document', label: 'Documents', h: 214, s: 0.55 },
-  { id: 'code', label: 'Code & text', h: 128, s: 0.46 },
-  { id: 'data', label: 'Data & databases', h: 180, s: 0.5 },
-  { id: 'binary', label: 'Programs & libraries', h: 2, s: 0.5 },
-  { id: 'font', label: 'Fonts', h: 96, s: 0.4 },
-  { id: 'temp', label: 'Logs, cache & temp', h: 30, s: 0.14 },
-  { id: 'other', label: 'Other', h: 0, s: 0 },
+  { id: 'video', label: 'Video', hint: '', h: 278, s: 0.5 },
+  { id: 'image', label: 'Images', hint: '', h: 322, s: 0.52 },
+  { id: 'audio', label: 'Audio', hint: '', h: 192, s: 0.55 },
+  { id: 'archive', label: 'Archives', hint: '', h: 42, s: 0.62 },
+  { id: 'disk', label: 'Disk & VM images', hint: '', h: 20, s: 0.6 },
+  { id: 'document', label: 'Documents', hint: '', h: 214, s: 0.55 },
+  { id: 'code', label: 'Code & text', hint: '', h: 128, s: 0.46 },
+  { id: 'data', label: 'Data & databases', hint: '', h: 180, s: 0.5 },
+  { id: 'binary', label: 'Programs & libraries', hint: '', h: 2, s: 0.5 },
+  { id: 'font', label: 'Fonts', hint: '', h: 96, s: 0.4 },
+  { id: 'temp', label: 'Logs, cache & temp', hint: '', h: 28, s: 0.3 },
+  {
+    id: 'other',
+    label: 'Other',
+    hint: 'Files with no extension, or one QuickSpace does not recognise.',
+    h: 0,
+    s: 0,
+  },
+  {
+    id: 'mixed',
+    label: 'Mixed folders',
+    hint: 'Folders and merged small items where no one kind of file makes up half of the space.',
+    h: 215,
+    s: 0.16,
+  },
 ];
 
-const OTHER = CATEGORIES.length - 1;
+const BY_ID = new Map(CATEGORIES.map((c) => [c.id, c]));
+const OTHER_CATEGORY = BY_ID.get('other')!;
+const MIXED_CATEGORY = BY_ID.get('mixed')!;
 
-/** Extension (no dot, lower case) to a [`CATEGORIES`] id. */
-const EXTENSIONS: Record<string, string> = {
-  // Video
-  mp4: 'video', mkv: 'video', avi: 'video', mov: 'video', wmv: 'video', flv: 'video',
-  webm: 'video', m4v: 'video', mpg: 'video', mpeg: 'video', m2ts: 'video',
-  vob: 'video', rmvb: 'video', '3gp': 'video', ogv: 'video',
-  // Images
-  jpg: 'image', jpeg: 'image', png: 'image', gif: 'image', bmp: 'image', tif: 'image',
-  tiff: 'image', webp: 'image', heic: 'image', heif: 'image', svg: 'image', ico: 'image',
-  raw: 'image', cr2: 'image', nef: 'image', arw: 'image', dng: 'image', psd: 'image',
-  xcf: 'image', ai: 'image', eps: 'image', avif: 'image',
-  // Audio
-  mp3: 'audio', wav: 'audio', flac: 'audio', aac: 'audio', ogg: 'audio', m4a: 'audio',
-  wma: 'audio', opus: 'audio', aiff: 'audio', alac: 'audio', mid: 'audio', midi: 'audio',
-  // Archives
-  zip: 'archive', rar: 'archive', '7z': 'archive', tar: 'archive', gz: 'archive',
-  bz2: 'archive', xz: 'archive', zst: 'archive', lz4: 'archive', cab: 'archive',
-  tgz: 'archive', jar: 'archive', war: 'archive', pkg: 'archive', deb: 'archive',
-  rpm: 'archive', apk: 'archive', nupkg: 'archive', whl: 'archive', crx: 'archive',
-  // Disk and VM images
-  iso: 'disk', img: 'disk', vhd: 'disk', vhdx: 'disk', vmdk: 'disk', vdi: 'disk',
-  qcow2: 'disk', dmg: 'disk', wim: 'disk', esd: 'disk', vmem: 'disk',
-  // Documents
-  pdf: 'document', doc: 'document', docx: 'document', xls: 'document', xlsx: 'document',
-  ppt: 'document', pptx: 'document', odt: 'document', ods: 'document', odp: 'document',
-  rtf: 'document', epub: 'document', mobi: 'document', azw3: 'document', djvu: 'document',
-  pages: 'document', numbers: 'document', key: 'document', one: 'document',
-  // Code and text
-  txt: 'code', md: 'code', rs: 'code', c: 'code', h: 'code', cpp: 'code', hpp: 'code',
-  cc: 'code', cs: 'code', java: 'code', kt: 'code', swift: 'code', go: 'code', py: 'code',
-  rb: 'code', php: 'code', js: 'code', mjs: 'code', cjs: 'code', jsx: 'code', ts: 'code',
-  tsx: 'code', svelte: 'code', vue: 'code', html: 'code', htm: 'code', css: 'code',
-  scss: 'code', less: 'code', sh: 'code', bash: 'code', zsh: 'code', ps1: 'code',
-  bat: 'code', cmd: 'code', lua: 'code', pl: 'code', r: 'code', scala: 'code',
-  sql: 'code', patch: 'code', diff: 'code', tex: 'code',
-  // Data and databases
-  json: 'data', xml: 'data', yaml: 'data', yml: 'data', toml: 'data', ini: 'data',
-  cfg: 'data', conf: 'data', csv: 'data', tsv: 'data', parquet: 'data', avro: 'data',
-  db: 'data', sqlite: 'data', sqlite3: 'data', mdb: 'data', accdb: 'data', pdb: 'data',
-  dat: 'data', pak: 'data', bak: 'data', idx: 'data', pack: 'data',
-  // `.bin` is far more often a build artefact or blob than a disk image.
-  bin: 'data', rmeta: 'data',
-  // Programs and libraries
-  exe: 'binary', dll: 'binary', so: 'binary', dylib: 'binary', sys: 'binary',
-  msi: 'binary', o: 'binary', obj: 'binary', lib: 'binary', a: 'binary', pyd: 'binary',
-  node: 'binary', wasm: 'binary', rlib: 'binary', app: 'binary', msix: 'binary',
-  // Fonts
-  ttf: 'font', otf: 'font', woff: 'font', woff2: 'font', eot: 'font', fon: 'font',
-  // Logs, cache and temp
-  log: 'temp', tmp: 'temp', temp: 'temp', cache: 'temp', dmp: 'temp', etl: 'temp',
-  crdownload: 'temp', part: 'temp', swp: 'temp', old: 'temp', chk: 'temp', evtx: 'temp',
+/** Tiles whose type wasn't worked out: folders while a scan is still running. */
+export const UNSORTED: Category = {
+  id: 'unsorted',
+  label: 'Not sorted yet',
+  hint: 'Folder types are worked out once the scan has finished.',
+  h: 0,
+  s: 0,
 };
 
-const BY_EXTENSION = new Map<string, number>(
-  Object.entries(EXTENSIONS).map(([ext, id]) => [ext, CATEGORIES.findIndex((c) => c.id === id)]),
-);
-
-/** Index into [`CATEGORIES`] for a file name; the fallback for no or unknown extension. */
-export function categoryOf(name: string): number {
-  const dot = name.lastIndexOf('.');
-  if (dot <= 0 || dot === name.length - 1) return OTHER;
-  const ext = name.slice(dot + 1).toLowerCase();
-  // Long tails like `.backup-2024-01-02` are names, not extensions.
-  if (ext.length > 8) return OTHER;
-  return BY_EXTENSION.get(ext) ?? OTHER;
+/** The category of each `header.types` entry, in order. An id from a newer backend reads as other. */
+function frameCategories(f: Frame): Category[] {
+  return f.header.types.map((id) => BY_ID.get(id) ?? OTHER_CATEGORY);
 }
 
-/** Bytes per category among the frame's file tiles, largest first; empty ones dropped. */
-export function categoryTotals(f: Frame): { category: Category; bytes: number }[] {
-  const totals = new Float64Array(CATEGORIES.length);
-  for (let i = 0; i < f.count; i++) {
-    if (f.kind(i) === Kind.File) totals[categoryOf(f.name(i))] += f.size[i];
+/** A kind of file, as opposed to the catch-alls; only these tint a folder's frame. */
+const isKind = (c: Category) => c !== OTHER_CATEGORY && c !== MIXED_CATEGORY && c !== UNSORTED;
+
+/** The category of tile `i`. */
+export function categoryOfTile(f: Frame, i: number): Category {
+  return frameCategories(f)[f.types[i]] ?? UNSORTED;
+}
+
+/** What the tooltip says about tile `i` in file-type mode, or null if nothing is known. */
+export function describeType(f: Frame, i: number): string | null {
+  const c = categoryOfTile(f, i);
+  if (f.kind(i) === Kind.File) {
+    const ext = f.extension(i);
+    return `${c === OTHER_CATEGORY ? 'Unrecognised type' : c.label}${ext ? ` (.${ext})` : ' (no extension)'}`;
   }
-  return CATEGORIES.map((category, i) => ({ category, bytes: totals[i] }))
-    .filter((e) => e.bytes > 0)
-    .sort((a, b) => b.bytes - a.bytes);
+  if (c === UNSORTED) return null;
+  if (c === MIXED_CATEGORY) return 'Mixed contents';
+  if (c === OTHER_CATEGORY) return 'Mostly unrecognised files';
+  return `Mostly ${c.label.toLowerCase()}`;
+}
+
+export interface TypeRow {
+  category: Category;
+  bytes: number;
+  /** For "Other": what its biggest members are called, so the gray isn't a mystery. */
+  detail?: string;
+}
+
+/** How many unrecognised extensions the legend names. */
+const NAMED_EXTENSIONS = 4;
+
+/**
+ * Bytes per category among the tiles that are drawn as one solid block (files,
+ * merged small items, folders shown closed), largest first. A folder's tile
+ * counts whole toward the type it is coloured as, so the legend adds up to
+ * what is on screen; folders that only frame their contents don't count.
+ */
+export function categoryTotals(f: Frame): TypeRow[] {
+  const cats = frameCategories(f);
+  const unsorted = cats.length;
+  const other = cats.indexOf(OTHER_CATEGORY);
+  const totals = new Float64Array(cats.length + 1);
+  const unknown = new Map<string, number>();
+  for (let i = 0; i < f.count; i++) {
+    const kind = f.kind(i);
+    if (kind === Kind.Dir && f.childCount[i] > 0) continue;
+    const t = f.types[i];
+    let slot = t < unsorted ? t : unsorted;
+    // Links and devices carry no type of their own.
+    if (slot === unsorted && (kind === Kind.Link || kind === Kind.Other)) slot = other;
+    totals[slot] += f.size[i];
+    if (slot === other && kind === Kind.File) {
+      const ext = f.extension(i);
+      unknown.set(ext, (unknown.get(ext) ?? 0) + f.size[i]);
+    }
+  }
+  const rows: TypeRow[] = [];
+  for (let k = 0; k <= unsorted; k++) {
+    if (totals[k] <= 0) continue;
+    const row: TypeRow = { category: cats[k] ?? UNSORTED, bytes: totals[k] };
+    if (k === other && unknown.size) {
+      const top = [...unknown].sort((a, b) => b[1] - a[1]);
+      const names = top.slice(0, NAMED_EXTENSIONS).map(([ext]) => (ext ? `.${ext}` : 'no extension'));
+      row.detail = names.join(', ') + (top.length > NAMED_EXTENSIONS ? ' …' : '');
+    }
+    rows.push(row);
+  }
+  return rows.sort((a, b) => b.bytes - a.bytes);
 }
 
 /**
  * RGBA8 per tile, for the given colour mode. `branch` gives each branch (a
  * direct child of the view folder) its own hue from `palette`, so it stays
- * recognisable at any depth; `size` and `type` colour every tile on its own.
+ * recognisable at any depth; `size` and `type` colour every tile on its own
+ * (`type` from the frame's types: a folder shown closed, or a tile of merged
+ * small items, takes the type it mostly holds).
  * Files are bright cushions, folders darker flat frames, merged small items a
  * muted stripe, whatever the mode.
  */
 export function tileColors(f: Frame, palette = new Palette(), mode: ColorMode = 'branch'): Uint8Array {
   const out = new Uint8Array(4 * f.count);
   const hue = new Float32Array(f.count);
+  const cats = frameCategories(f);
   // Assigned in every mode, so branch hues don't shift when the mode is toggled.
   palette.assign(f, hue);
   for (let i = 0; i < f.count; i++) {
@@ -428,9 +459,14 @@ export function tileColors(f: Frame, palette = new Palette(), mode: ColorMode = 
     const o = 4 * i;
     let style: number;
     if (kind === Kind.Rest) {
-      // Merged tiles hold a mix of sizes and types, so they stay neutral.
+      // Merged tiles hold a mix of sizes, so by folder or size they stay neutral.
       style = 4;
-      hsl(mode === 'branch' ? hue[i] : 0, mode === 'branch' ? 0.18 : 0, 0.5, out, o);
+      if (mode === 'type') {
+        const c = cats[f.types[i]] ?? UNSORTED;
+        hsl(c.h, c.s * 0.6, 0.44, out, o);
+      } else {
+        hsl(mode === 'branch' ? hue[i] : 0, mode === 'branch' ? 0.18 : 0, 0.5, out, o);
+      }
     } else if (kind === Kind.Dir) {
       style = 2;
       if (mode === 'size') {
@@ -439,7 +475,14 @@ export function tileColors(f: Frame, palette = new Palette(), mode: ColorMode = 
         const [r, g, b] = sizeColor(sizeRank(f.size[i]));
         [out[o], out[o + 1], out[o + 2]] = [r * 0.52, g * 0.52, b * 0.52];
       } else if (mode === 'type') {
-        hsl(0, 0, Math.max(0.16, 0.3 - 0.025 * depth), out, o);
+        const c = cats[f.types[i]] ?? UNSORTED;
+        if (f.childCount[i] > 0) {
+          // A frame around its contents: dark, with a tint of what is inside.
+          hsl(c.h, isKind(c) ? c.s * 0.4 : 0, Math.max(0.16, 0.3 - 0.025 * depth), out, o);
+        } else {
+          // Shown closed, so this one block stands for everything in it.
+          hsl(c.h, c.s * 0.85, 0.42, out, o);
+        }
       } else {
         const s = f.flags(i) & FLAG_READ_ERROR ? 0.05 : 0.28;
         hsl(hue[i], s, Math.max(0.2, 0.36 - 0.03 * depth), out, o);
@@ -450,7 +493,7 @@ export function tileColors(f: Frame, palette = new Palette(), mode: ColorMode = 
       [out[o], out[o + 1], out[o + 2]] = [r, g, b];
     } else if (mode === 'type') {
       style = 0;
-      const c = CATEGORIES[kind === Kind.File ? categoryOf(f.name(i)) : OTHER];
+      const c = kind === Kind.File ? (cats[f.types[i]] ?? UNSORTED) : OTHER_CATEGORY;
       hsl(c.h, c.s, 0.58, out, o);
     } else if (kind === Kind.File) {
       style = 0;

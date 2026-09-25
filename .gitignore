@@ -21,3 +21,6 @@ Thumbs.db
 # Misc
 *.log
 .env
+
+# Scratch files from trying the Recycle Bin delete by hand
+.trash-test/

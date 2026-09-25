@@ -19,6 +19,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod advisor;
 mod trash;
 
 use std::io;
@@ -28,7 +29,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use qs_model::{Kind, NodeId, ROOT, Tree};
 use qs_scan::{Engine, Method, ScanOptions, ScanStats};
-use qs_view::View;
+use qs_view::{TypeIndex, View};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody, Request, Response};
 use tauri::{State, WebviewWindow};
@@ -47,6 +48,13 @@ struct Inner {
     scan: Option<Running>,
     /// The folder last laid out, so an export can name itself after it.
     folder: NodeId,
+    /// Deletions applied to `tree` since the scan. With `generation`, it says
+    /// which state of the tree an index was built from.
+    edits: u64,
+    /// What each folder of `tree` mostly holds, for the treemap's file-type
+    /// colours. Built the first time a layout asks for it, and dropped
+    /// whenever `tree` changes.
+    types: Option<Arc<TypeIndex>>,
 }
 
 struct Running {
@@ -61,6 +69,10 @@ struct ViewArg {
     width: f64,
     height: f64,
     max_depth: Option<u8>,
+    /// Colour by file type: the frame's folder and merged tiles get a type.
+    /// Costs one pass over the tree the first time, and only on a finished scan.
+    #[serde(default)]
+    types: bool,
 }
 
 impl From<ViewArg> for View {
@@ -166,6 +178,8 @@ async fn scan(
         }
         // Free the old tree before the new one grows.
         inner.tree = None;
+        inner.types = None;
+        inner.edits = 0;
         inner.folder = ROOT;
         inner.generation += 1;
         inner.scan = Some(Running {
@@ -218,17 +232,35 @@ async fn scan(
 /// the scan's progress frames instead and returns an empty body.
 #[tauri::command]
 async fn layout(view: ViewArg, session: State<'_, Session>) -> Result<Response, String> {
-    let tree = {
+    let (tree, state, cached) = {
         let mut inner = session.0.lock().unwrap();
         inner.folder = view.folder;
         if let Some(running) = &inner.scan {
             *running.view.lock().unwrap() = view.into();
             return Ok(Response::new(Vec::new()));
         }
-        inner.tree.clone().ok_or("nothing scanned yet")?
+        let tree = inner.tree.clone().ok_or("nothing scanned yet")?;
+        (tree, (inner.generation, inner.edits), inner.types.clone())
     };
-    let tree = tree.read().unwrap();
-    let frame = qs_view::frame(&tree, checked(&tree, view.into()), "");
+    let guard = tree.read().unwrap();
+    // An index that is already built is used even when this layout didn't ask
+    // for one; it is free, and the frame stays valid for every colour mode.
+    let (types, built) = match cached {
+        Some(types) => (Some(types), false),
+        None if view.types => (Some(Arc::new(TypeIndex::build(&guard))), true),
+        None => (None, false),
+    };
+    let frame = qs_view::frame_with(&guard, checked(&guard, view.into()), types.as_deref(), "");
+    // The session is locked only once the tree's lock is let go: `reveal` and
+    // the others take the two in the opposite order.
+    drop(guard);
+    if built {
+        // Kept only if the tree is still the one it was built from.
+        let mut inner = session.0.lock().unwrap();
+        if (inner.generation, inner.edits) == state {
+            inner.types = types;
+        }
+    }
     Ok(Response::new(frame))
 }
 
@@ -354,10 +386,7 @@ struct Deleted {
 /// root. The confirmation, with the full path, has already happened in the UI;
 /// this checks that the path still exists and still says what the UI showed.
 #[tauri::command]
-async fn delete_to_trash(
-    node: NodeId,
-    session: State<'_, Session>,
-) -> Result<Deleted, String> {
+async fn delete_to_trash(node: NodeId, session: State<'_, Session>) -> Result<Deleted, String> {
     if node == ROOT {
         return Err("the scanned folder itself can't be deleted from here".into());
     }
@@ -386,6 +415,12 @@ async fn delete_to_trash(
         .map_err(|e| format!("{}: {e}", path.display()))?;
 
     tree.write().unwrap().remove(node);
+    // Folder totals changed, so what they mostly hold may have too.
+    {
+        let mut inner = session.0.lock().unwrap();
+        inner.edits += 1;
+        inner.types = None;
+    }
     Ok(Deleted {
         path: path.display().to_string(),
         size,
@@ -405,24 +440,58 @@ fn file_manager() -> &'static str {
     }
 }
 
+/// Whether `path` is a drive's `$Recycle.Bin` or something inside it.
+#[cfg(windows)]
+fn in_recycle_bin(path: &Path) -> bool {
+    use std::path::Component;
+    path.components()
+        .find_map(|c| match c {
+            Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .is_some_and(|name| name.eq_ignore_ascii_case("$Recycle.Bin"))
+}
+
 #[cfg(windows)]
 fn show_in_file_manager(path: &Path) -> io::Result<()> {
     use std::ffi::OsString;
+    use std::os::windows::fs::MetadataExt;
     use std::os::windows::process::CommandExt;
-    // Explorer parses its own command line, so the argument goes through
-    // unescaped; as an OsString it keeps names that aren't valid Unicode.
-    // Windows paths can't contain a quote, so the quoting is unambiguous.
-    let mut arg = OsString::from("/select,\"");
-    arg.push(path);
-    arg.push("\"");
+
+    /// FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM.
+    const PROTECTED: u32 = 0x2 | 0x4;
+
+    let mut explorer = std::process::Command::new("explorer.exe");
+    if in_recycle_bin(path) {
+        // Nobody browses `C:\$Recycle.Bin` by path, and Explorer can't select
+        // it (below); what the user wants to see is the Recycle Bin.
+        explorer.arg("shell:RecycleBinFolder");
+    } else {
+        // Explorer can't select an item it isn't showing, and unless the user
+        // turned on "protected operating system files" that is anything both
+        // hidden and system: it opens the parent with nothing selected. A
+        // folder like that is opened itself instead.
+        let protected_dir = std::fs::metadata(path)
+            .is_ok_and(|m| m.is_dir() && m.file_attributes() & PROTECTED == PROTECTED);
+        // Explorer parses its own command line, so the argument goes through
+        // unescaped; as an OsString it keeps names that aren't valid Unicode.
+        // Windows paths can't contain a quote, so the quoting is unambiguous.
+        let mut arg = OsString::from(if protected_dir { "\"" } else { "/select,\"" });
+        arg.push(path);
+        arg.push("\"");
+        explorer.raw_arg(arg);
+    }
     // It exits 1 even when it worked, so the status is not worth waiting for.
-    std::process::Command::new("explorer.exe").raw_arg(arg).spawn()?;
+    explorer.spawn()?;
     Ok(())
 }
 
 #[cfg(target_os = "macos")]
 fn show_in_file_manager(path: &Path) -> io::Result<()> {
-    std::process::Command::new("open").arg("-R").arg(path).spawn()?;
+    std::process::Command::new("open")
+        .arg("-R")
+        .arg(path)
+        .spawn()?;
     Ok(())
 }
 
@@ -484,6 +553,7 @@ fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Session::default())
+        .manage(advisor::Advisor::default())
         .invoke_handler(tauri::generate_handler![
             scan,
             layout,
@@ -494,8 +564,39 @@ fn main() {
             file_manager,
             pick_folder,
             startup_path,
-            places
+            places,
+            advisor::advisor_settings,
+            advisor::advisor_save,
+            advisor::advisor_set_key,
+            advisor::advisor_check_key,
+            advisor::advisor_clear_key,
+            advisor::advisor_models,
+            advisor::advisor_preview,
+            advisor::advisor_analyze,
+            advisor::advisor_cancel
         ])
         .run(tauri::generate_context!())
         .expect("error while running QuickSpace");
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_drives_recycle_bin_and_what_is_in_it_open_the_recycle_bin() {
+        assert!(in_recycle_bin(Path::new(r"C:\$Recycle.Bin")));
+        assert!(in_recycle_bin(Path::new(
+            r"D:\$RECYCLE.BIN\S-1-5-21-1\$R1A2B3C.zip"
+        )));
+        assert!(in_recycle_bin(Path::new(r"\\?\C:\$Recycle.Bin")));
+    }
+
+    #[test]
+    fn other_paths_are_revealed_where_they_are() {
+        assert!(!in_recycle_bin(Path::new(r"C:\Users\me\Downloads")));
+        // Only the drive's own bin counts, not a folder that happens to share the name.
+        assert!(!in_recycle_bin(Path::new(r"C:\Users\me\$Recycle.Bin")));
+        assert!(!in_recycle_bin(Path::new(r"C:\")));
+    }
 }

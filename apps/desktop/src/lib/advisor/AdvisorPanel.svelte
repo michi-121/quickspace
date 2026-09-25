@@ -1,0 +1,604 @@
+<script lang="ts">
+  import * as ipc from '../ipc';
+  import type {
+    Analysis,
+    AdvisorSettings,
+    AdviceAction,
+    AdviceCategory,
+    Confidence,
+    Recommendation,
+    Risk,
+  } from '../ipc';
+  import { bytes, count } from '../format';
+
+  interface Props {
+    settings: AdvisorSettings | null;
+    /** The finished scan is there to analyze. */
+    ready: boolean;
+    /** The result. The owner keeps it, so it survives closing the panel. */
+    analysis: Analysis | null;
+    /** What has been moved to the Recycle Bin since the scan. */
+    deleted: ipc.Deleted[];
+    /** What this desktop calls its file manager. */
+    manager: string;
+    /** The settings changed; the owner reloads them. */
+    onsettingschanged: () => void;
+    onopensettings: () => void;
+    onclose: () => void;
+    /** Open a folder in the treemap. */
+    onshow: (folder: number) => void;
+    onreveal: (node: number) => void;
+    /** The owner confirms, then moves it to the Recycle Bin. */
+    ondelete: (item: ipc.Item) => void;
+  }
+  let {
+    settings,
+    ready,
+    analysis = $bindable(null),
+    deleted,
+    manager,
+    onsettingschanged,
+    onopensettings,
+    onclose,
+    onshow,
+    onreveal,
+    ondelete,
+  }: Props = $props();
+
+  let busy = $state(false);
+  let error = $state('');
+  let elapsed = $state(0);
+  /** Told apart so an answer that arrives after a cancel, or after a newer run began, is ignored. */
+  let run = 0;
+
+  let sheet = $state.raw<HTMLDialogElement | null>(null);
+  let preview = $state.raw<ipc.Preview | null>(null);
+  let previewError = $state('');
+  /** Asking for consent before the first analysis, or just looking. */
+  let consenting = $state(false);
+  let agreeing = $state(false);
+
+  let freed = $derived(deleted.reduce((sum, d) => sum + d.size, 0));
+
+  $effect(() => {
+    if (!busy) return;
+    const started = performance.now();
+    elapsed = 0;
+    const timer = setInterval(() => (elapsed = Math.floor((performance.now() - started) / 1000)), 500);
+    return () => clearInterval(timer);
+  });
+
+  async function openPreview(forConsent: boolean) {
+    consenting = forConsent;
+    preview = null;
+    previewError = '';
+    try {
+      sheet?.showModal();
+    } catch {
+      // Already open.
+    }
+    try {
+      preview = await ipc.advisorPreview();
+    } catch (e) {
+      previewError = String(e);
+    }
+  }
+
+  function analyze() {
+    if (!settings?.has_key) return onopensettings();
+    // The first time, show exactly what leaves the machine and ask.
+    if (!settings.consented) return openPreview(true);
+    return start();
+  }
+
+  async function agree() {
+    agreeing = true;
+    try {
+      await ipc.advisorSave({ consented: true });
+      onsettingschanged();
+      sheet?.close();
+      await start();
+    } catch (e) {
+      previewError = String(e);
+    }
+    agreeing = false;
+  }
+
+  async function start() {
+    const mine = ++run;
+    busy = true;
+    error = '';
+    try {
+      const result = await ipc.advisorAnalyze();
+      if (mine === run) analysis = result;
+    } catch (e) {
+      if (mine === run && e !== 'cancelled') error = String(e);
+    }
+    if (mine === run) busy = false;
+  }
+
+  function cancel() {
+    run++;
+    busy = false;
+    ipc.advisorCancel();
+  }
+
+  const RISK: Record<Risk, string> = { safe: 'Safe', low: 'Low risk', medium: 'Check first', high: 'Risky' };
+  const CONFIDENCE: Record<Confidence, string> = { high: 'Confident', medium: 'Fairly sure', low: 'Unsure' };
+  const ACTION: Record<AdviceAction, string> = {
+    delete: 'Delete',
+    review: 'Review',
+    move_or_archive: 'Move or archive',
+    use_system_tool: 'Use a system tool',
+  };
+  const CATEGORY: Record<AdviceCategory, string> = {
+    cache: 'Cache',
+    temp: 'Temporary files',
+    build_or_dependencies: 'Build output or dependencies',
+    logs_and_dumps: 'Logs and dumps',
+    installers_and_images: 'Installers and disk images',
+    old_downloads: 'Old downloads',
+    virtual_disk: 'Virtual disk',
+    media: 'Media',
+    system: 'System',
+    other: 'Other',
+  };
+
+  function age(days: number): string {
+    if (days < 1) return 'changed today';
+    if (days < 60) return `last changed ${days} days ago`;
+    if (days < 730) return `last changed ${Math.round(days / 30)} months ago`;
+    return `last changed ${Math.round(days / 365)} years ago`;
+  }
+
+  function gone(rec: Recommendation): boolean {
+    const sep = rec.path.includes('\\') ? '\\' : '/';
+    return deleted.some((d) => d.path === rec.path || rec.path.startsWith(d.path.endsWith(sep) ? d.path : d.path + sep));
+  }
+
+  /** A run costs a cent or so, so digits below the cent matter. */
+  const dollars = (n: number) =>
+    n === 0 ? '$0.00' : n < 0.0001 ? '< $0.0001' : `$${n.toFixed(n < 0.01 ? 4 : n < 1 ? 3 : 2)}`;
+
+  const tokens = (usage: NonNullable<Analysis['usage']>) =>
+    `${count(usage.prompt_tokens + usage.completion_tokens)} tokens (${count(usage.prompt_tokens)} in, ${count(usage.completion_tokens)} out)`;
+
+  /** What the delete confirmation and the treemap's own menu take. */
+  function asItem(rec: Recommendation): ipc.Item {
+    return {
+      node: rec.node,
+      name: rec.name,
+      path: rec.path,
+      kind: rec.kind,
+      size: rec.size,
+      items: rec.items,
+    };
+  }
+</script>
+
+<aside class="advisor" aria-label="AI cleanup advice">
+  <header>
+    <h2>AI advice</h2>
+    <button class="icon" title="Settings" aria-label="AI advice settings" onclick={onopensettings}>⚙</button>
+    <button class="icon" title="Close" aria-label="Close the AI panel" onclick={onclose}>✕</button>
+  </header>
+
+  <div class="body">
+    {#if busy}
+      <div class="center">
+        <p class="spinner" aria-hidden="true"></p>
+        <p>Asking {settings?.model}…</p>
+        <p class="muted">{elapsed} s · this can take up to a minute</p>
+        <button onclick={cancel}>Cancel</button>
+      </div>
+    {:else}
+      {#if error}
+        <p class="error" role="alert">{error}</p>
+      {/if}
+
+      {#if analysis}
+        {@const usage = analysis.usage}
+        <section class="summary">
+          <p>{analysis.summary}</p>
+          {#if analysis.reclaimable_bytes > 0}
+            <p class="big">
+              Up to <strong>{bytes(analysis.reclaimable_bytes)}</strong> could be freed
+              <span class="muted">by the safe and low-risk deletions below</span>
+            </p>
+          {/if}
+          {#if freed > 0}<p class="freed">You've freed {bytes(freed)} so far.</p>{/if}
+        </section>
+
+        <ol class="recs">
+          {#each analysis.recommendations as rec (rec.node)}
+            {@const removed = gone(rec)}
+            <li class="rec" class:removed>
+              <div class="top">
+                <span class="risk {rec.risk}">{RISK[rec.risk]}</span>
+                <strong class="title">{rec.title}</strong>
+                <span class="size">{bytes(rec.size)}</span>
+              </div>
+              <p class="path" title={rec.path}>{rec.path}</p>
+              <p class="meta">
+                {ACTION[rec.action]} · {CATEGORY[rec.category]}
+                {#if rec.kind === ipc.Kind.Dir}· {count(rec.items)} items{/if}
+                {#if rec.age_days !== null}· {age(rec.age_days)}{/if}
+                · <span class="confidence {rec.confidence}" title="How sure the model says it is about what this is and what removing it does">{CONFIDENCE[rec.confidence]}</span>
+              </p>
+              <p class="reason">{rec.reason}</p>
+              {#if rec.impact}<p class="impact"><span class="muted">If removed:</span> {rec.impact}</p>{/if}
+              {#if rec.how_to}<p class="how">{rec.how_to}</p>{/if}
+              {#if removed}
+                <p class="done">Moved to the Recycle Bin.</p>
+              {:else}
+                <div class="actions">
+                  <button onclick={() => onshow(rec.kind === ipc.Kind.Dir ? rec.node : rec.parent)}>
+                    Show in treemap
+                  </button>
+                  <button onclick={() => onreveal(rec.node)}>Reveal in {manager}</button>
+                  {#if rec.action === 'delete' && !rec.protected}
+                    <button class="danger" onclick={() => ondelete(asItem(rec))}>Move to Recycle Bin…</button>
+                  {/if}
+                </div>
+              {/if}
+            </li>
+          {/each}
+        </ol>
+
+        {#if analysis.tips.length}
+          <section class="tips">
+            <h3>Also worth trying</h3>
+            <ul>
+              {#each analysis.tips as tip}<li>{tip}</li>{/each}
+            </ul>
+          </section>
+        {/if}
+
+        <p class="foot muted">
+          {analysis.model} · saw {count(analysis.candidates)} items.
+          {#if usage && usage.cost !== null}
+            This answer cost <strong>{dollars(usage.cost)}</strong> · {tokens(usage)}.
+          {:else}
+            OpenRouter didn't report what this answer cost.
+          {/if}
+          A model can be wrong: check each item before deleting, and nothing is deleted without your confirmation.
+        </p>
+      {:else if !error}
+        <div class="intro">
+          <p>
+            Ask a model on OpenRouter where the space goes and what could be cleaned up: caches, temporary files,
+            build output, old installers and other leftovers.
+          </p>
+          <p class="muted">
+            It sees the names, sizes and ages of the largest items, what kinds of file each folder holds and its
+            biggest entries, never file contents. Nothing is deleted unless you confirm it.
+          </p>
+        </div>
+      {/if}
+
+      <div class="run">
+        {#if !settings?.has_key}
+          <button class="primary" onclick={onopensettings}>Add your OpenRouter key…</button>
+        {:else}
+          <button class="primary" onclick={analyze} disabled={!ready}>
+            {analysis ? 'Analyze again' : 'Analyze this scan'}
+          </button>
+          <button class="link" onclick={() => openPreview(false)} disabled={!ready}>Preview what's sent</button>
+        {/if}
+        {#if !ready}<p class="muted">Scan a folder or drive first.</p>{/if}
+        {#if settings?.has_key}<p class="muted">Model: {settings.model}</p>{/if}
+      </div>
+    {/if}
+  </div>
+</aside>
+
+<dialog class="sheet" bind:this={sheet}>
+  {#if consenting}
+    <h2>Send a summary of this scan?</h2>
+    <p>
+      To advise you, QuickSpace sends the text below to <b>{preview?.model ?? settings?.model}</b> through
+      OpenRouter. It holds folder and file <b>names</b>, sizes and ages, plus what kinds of file each folder holds
+      and its biggest entries, never file contents. Your account name and any email addresses are replaced.
+    </p>
+  {:else}
+    <h2>What an analysis sends</h2>
+  {/if}
+  <p class="note">Requests are limited to providers that say they neither keep nor train on prompts.</p>
+  {#if previewError}
+    <p class="error">{previewError}</p>
+  {:else if !preview}
+    <p class="note">Preparing…</p>
+  {:else}
+    <pre>{preview.payload}</pre>
+    <p class="note">{count(preview.candidates)} items · about {count(preview.approx_tokens)} tokens</p>
+  {/if}
+  <div class="sheet-actions">
+    <button onclick={() => sheet?.close()} disabled={agreeing}>{consenting ? 'Cancel' : 'Close'}</button>
+    {#if consenting}
+      <button class="primary" onclick={agree} disabled={!preview || agreeing}>Send, and don't ask again</button>
+    {/if}
+  </div>
+</dialog>
+
+<style>
+  .advisor {
+    display: flex;
+    flex-direction: column;
+    width: 400px;
+    min-width: 0;
+    border-left: 1px solid var(--line);
+    background: var(--panel);
+  }
+  header {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    padding: 8px 10px 8px 14px;
+    border-bottom: 1px solid var(--line);
+  }
+  h2 {
+    flex: 1;
+    margin: 0;
+    font-size: 14px;
+  }
+  h3 {
+    margin: 0 0 4px;
+    font-size: 12px;
+    color: var(--muted);
+  }
+  .body {
+    flex: 1;
+    min-height: 0;
+    padding: 12px 14px 16px;
+    overflow-y: auto;
+  }
+  p {
+    margin: 0 0 8px;
+  }
+  .muted,
+  .note {
+    color: var(--muted);
+    font-size: 12px;
+  }
+  .error {
+    color: var(--danger);
+  }
+  button {
+    padding: 4px 10px;
+    border-radius: 5px;
+    border: 1px solid var(--line);
+    background: #262a31;
+    cursor: pointer;
+  }
+  button:hover:not(:disabled) {
+    background: #2f343c;
+  }
+  button:disabled {
+    cursor: default;
+    opacity: 0.5;
+  }
+  .primary {
+    background: #2463c4;
+    border-color: #2f72da;
+  }
+  .primary:hover:not(:disabled) {
+    background: #2b6fd6;
+  }
+  .icon {
+    padding: 1px 7px;
+    border: none;
+    background: none;
+    color: var(--muted);
+    font-size: 14px;
+  }
+  .icon:hover:not(:disabled) {
+    color: var(--text);
+    background: #ffffff10;
+  }
+  .link {
+    border: none;
+    background: none;
+    color: var(--accent);
+    padding-inline: 4px;
+  }
+  .link:hover:not(:disabled) {
+    background: none;
+    text-decoration: underline;
+  }
+  .center {
+    display: grid;
+    justify-items: center;
+    gap: 2px;
+    padding-top: 60px;
+    text-align: center;
+  }
+  .spinner {
+    width: 26px;
+    height: 26px;
+    margin: 0 0 10px;
+    border: 3px solid var(--line);
+    border-top-color: var(--accent);
+    border-radius: 50%;
+    animation: spin 0.9s linear infinite;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .spinner {
+      animation-duration: 3s;
+    }
+  }
+  .summary {
+    margin-bottom: 12px;
+  }
+  .big {
+    margin-top: 6px;
+    font-size: 14px;
+  }
+  .big strong {
+    color: var(--accent);
+    font-variant-numeric: tabular-nums;
+  }
+  .freed {
+    color: var(--accent);
+  }
+  .recs {
+    display: grid;
+    gap: 8px;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+  .rec {
+    padding: 9px 10px;
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    background: var(--bg);
+  }
+  .rec.removed {
+    opacity: 0.55;
+  }
+  .top {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+  .title {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .size {
+    font-variant-numeric: tabular-nums;
+    color: var(--muted);
+    white-space: nowrap;
+  }
+  .risk {
+    padding: 0 6px;
+    border-radius: 8px;
+    border: 1px solid currentColor;
+    font-size: 11px;
+    white-space: nowrap;
+  }
+  .risk.safe {
+    color: #57c785;
+  }
+  .risk.low {
+    color: #a3c95a;
+  }
+  .risk.medium {
+    color: #e0b04a;
+  }
+  .risk.high {
+    color: var(--danger);
+  }
+  .path {
+    margin: 3px 0 0;
+    color: var(--muted);
+    font-size: 11px;
+    overflow-wrap: anywhere;
+  }
+  .meta {
+    margin: 2px 0 6px;
+    color: var(--muted);
+    font-size: 11px;
+  }
+  .reason {
+    margin-bottom: 4px;
+  }
+  .impact {
+    margin: 0 0 4px;
+    font-size: 12px;
+  }
+  .confidence.low {
+    color: #e0b04a;
+  }
+  .how {
+    padding: 4px 8px;
+    border-left: 2px solid var(--accent);
+    background: #ffffff08;
+    font-size: 12px;
+  }
+  .done {
+    margin: 6px 0 0;
+    color: var(--muted);
+  }
+  .actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 6px;
+  }
+  .actions button {
+    font-size: 12px;
+  }
+  .danger {
+    background: #8c2f28;
+    border-color: #a53c33;
+  }
+  .danger:hover:not(:disabled) {
+    background: #9d362e;
+  }
+  .tips {
+    margin-top: 14px;
+  }
+  .tips ul {
+    margin: 0;
+    padding-left: 18px;
+  }
+  .foot {
+    margin: 14px 0 0;
+  }
+  .foot strong {
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+  }
+  .run {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 14px;
+  }
+  .run p {
+    flex-basis: 100%;
+    margin: 0;
+  }
+  .sheet {
+    width: min(680px, calc(100vw - 48px));
+    max-height: calc(100vh - 48px);
+    padding: 18px 20px 16px;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    background: var(--panel);
+    color: var(--text);
+  }
+  .sheet::backdrop {
+    background: #000a;
+  }
+  .sheet h2 {
+    margin: 0 0 10px;
+    font-size: 15px;
+  }
+  .sheet pre {
+    max-height: 42vh;
+    margin: 8px 0;
+    padding: 8px 10px;
+    overflow: auto;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: var(--bg);
+    font-size: 11px;
+    white-space: pre-wrap;
+    word-break: break-all;
+  }
+  .sheet-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 12px;
+  }
+</style>

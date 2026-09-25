@@ -18,6 +18,8 @@ use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::ops::Range;
 
+pub mod filetype;
+
 pub type NodeId = u32;
 
 pub const ROOT: NodeId = 0;

@@ -18,7 +18,9 @@ pub fn send(path: &Path) -> io::Result<()> {
 #[cfg(windows)]
 fn platform(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
+    use windows_sys::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+    };
     use windows_sys::Win32::UI::Shell::{
         FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
         SHFileOperationW,
@@ -41,7 +43,7 @@ fn platform(path: &Path) -> io::Result<()> {
     let com = unsafe { CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32) };
     let mut op = SHFILEOPSTRUCTW {
         hwnd: std::ptr::null_mut(),
-        wFunc: FO_DELETE as u32,
+        wFunc: FO_DELETE,
         pFrom: wide.as_ptr(),
         pTo: std::ptr::null(),
         // ALLOWUNDO is what makes this the recycle bin and not an unlink.
@@ -83,7 +85,9 @@ fn platform(path: &Path) -> io::Result<()> {
         "tell application \"Finder\" to delete POSIX file {}",
         applescript_string(&path.to_string_lossy())
     );
-    run(std::process::Command::new("osascript").arg("-e").arg(script))
+    run(std::process::Command::new("osascript")
+        .arg("-e")
+        .arg(script))
 }
 
 /// Quotes a string for AppleScript, escaping backslashes and quotes.

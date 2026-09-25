@@ -259,6 +259,20 @@ Implemented in `qs-scan/src/walker` (benchmarks: [benchmarks.md](benchmarks.md))
   read in JavaScript through typed-array views without per-tile parsing.
   Commands return it via `tauri::ipc::Response`, and scans stream it over
   a `tauri::ipc::Channel`.
+- **File types:** "By file type" colours come from one table,
+  `qs_model::filetype`, shared with the advisor. A file is classified by
+  extension; one with none, or an unknown one, takes its type from the folder
+  it sits in when that says what it is (`Cache_Data`, `.git`, `blobs`, an
+  `.indexeddb.blob` folder), because on a real profile almost a fifth of all
+  bytes were extensionless cache entries. Each frame carries a type per tile
+  (the last column, indexing the header's `types`). A folder tile drawn closed,
+  or a merged "N small items" tile, has no file of its own to classify, so it
+  is coloured by what most of its bytes are (a majority, else "Mixed"), from a
+  `TypeIndex`: one pass over the finished tree, one byte per node, built the
+  first time a layout asks for types and dropped on a delete or a rescan.
+  While a scan runs it doesn't exist, and folders read "not sorted yet". The
+  legend adds up the solid tiles by the type they are coloured as, and names
+  what "Other" is made of (its biggest unrecognised extensions).
 - **Drawing:** WebGL2 draws all rectangles in one instanced call, with
   cushion shading. Labels (a 2D canvas) and hover hit-testing (descending
   the frame's folder tiles) run in the frontend, so hovering never crosses
@@ -282,6 +296,75 @@ Implemented in `qs-scan/src/walker` (benchmarks: [benchmarks.md](benchmarks.md))
     with a hue close to a bigger branch's is recoloured once.
 - **Phase 2:** live updates through the USN journal on NTFS, and the
   `notify` crate elsewhere.
+
+### Cleanup advisor (OpenRouter)
+`qs-advisor` (no UI, no Tauri) plus `apps/desktop/src-tauri/src/advisor.rs`.
+The user brings their own OpenRouter key; a model reads a digest of the scan
+and says what could go.
+
+- **Digest, not tree:** the tree is far too big to send and has no
+  timestamps. The digest is a couple of hundred numbered candidates, about
+  20K tokens for a 1.5M-file scan, built in about 0.2 s. Items get on it four
+  ways: best-first expansion of the largest folders (a folder that is 90% one
+  item is expanded but not listed, so one deep chain can't fill the list), the
+  largest files, name patterns (`rules.rs`: caches, temp, dependency and build
+  folders, dumps, disk images, Windows upgrade leftovers, game and model
+  libraries), and sets of big files with the same name and size (possible
+  copies; never under a protected path).
+- **What a folder says about itself:** a path and a size rarely say what a
+  folder is, so each listed folder also carries the kinds of file that hold
+  most of its bytes (`contents`, from the same `filetype::fold` pass the
+  treemap uses), its biggest direct entries with their ages (`largest_inside`)
+  and the days since an entry was last added or removed (`changed_days`). The
+  whole scan's bytes per kind (`by_kind`) opens the document. File and folder
+  ages come from a `stat` of the candidates and their biggest entries at
+  analysis time (a few hundred), so the scanners and the 40-byte node are
+  untouched.
+- **Answers by id:** the model returns candidate ids, never paths, in a
+  strict JSON schema. `response.rs` drops unknown and repeated ids, unknown
+  words read as the cautious value, and a protected path (`rules::is_protected`:
+  the OS, program and system folders) is never left as "delete" or "safe".
+  Each recommendation also carries `impact` (what the user loses) and
+  `confidence`; the schema puts `reason` before the verdict fields, since a
+  model writes in property order. Local checks then overrule the model: low
+  confidence can't be a delete, only high confidence can say "safe", and if
+  every copy of a duplicate set would be deleted the last one is kept.
+  Everything a model writes is capped in length. Names on disk are untrusted
+  input to the prompt, so the model's output can't do anything by itself: the
+  panel's delete goes through `delete_to_trash` by node id, after the usual
+  confirmation, and only for `delete` advice on unprotected items.
+- **Privacy:** only names, sizes and ages leave the machine, never contents
+  (that includes the names of a folder's biggest entries).
+  `Redactor` replaces the account name (as a whole path segment) and email
+  addresses (mail clients put them in file names) before sending. The first
+  analysis shows the exact payload and asks; "Preview what's sent" shows it
+  any time, and the consent dialog and the request use the same `payload()`.
+  Requests set `provider.data_collection: "deny"` and
+  `require_parameters: true`, so OpenRouter only routes to providers that
+  don't keep or train on prompts and that honour the schema. There is no
+  setting to lift either: a model only offered by providers that keep
+  prompts can't be used, and the run fails with a message saying so.
+- **Cost:** OpenRouter returns what each run cost (`usage.cost`, in US
+  dollars) with the answer, and the panel shows it with the token counts
+  under the summary. If a reply carries no cost, the panel says so instead
+  of guessing.
+- **Key handling:** the key lives in the OS credential store (Windows
+  Credential Manager, macOS Keychain, Secret Service on Linux) through
+  `keyring`, is checked against OpenRouter before it is saved, and never goes
+  back to the webview (which gets only its last four characters). The
+  webview's CSP forbids network access, so every call is made from Rust.
+  The client only speaks HTTPS, follows no redirects, and no error text
+  contains the key.
+- **Default model:** `~google/gemini-flash-latest`, OpenRouter's alias for the
+  newest Gemini Flash, so the default follows Google's current Flash instead
+  of a release that ages. The trade-off is that answers and price can change
+  when the alias moves. At the time of writing it offers structured outputs,
+  a 1M-token window and $0.75/$3.75 per million tokens, a few cents per run
+  at most. The picker lists every model with structured-output support.
+  `tests/live.rs` (network, no key) fails when the alias stops being offered.
+- **Not verified:** a real chat completion, which needs a paid key. The
+  request and reply handling are tested against a local mock server; the
+  model list, TLS and error mapping are checked against the real API.
 
 ## 3. Tech stack
 
@@ -325,6 +408,7 @@ webview problem) and Qt (slower to build safely, licensing).
 | Shell | Tauri 2 + dialog, opener, updater and log plugins; helper bundled via `externalBin` |
 | Frontend | TypeScript, Vite, Svelte 5, hand-written WebGL2 (no graphics library) |
 | Misc | `trash` (move to Recycle Bin/Trash), `notify` (phase 2) |
+| Advisor | `ureq` (blocking HTTPS, rustls) for OpenRouter, `keyring` for the API key |
 | Testing | `cargo-nextest`, `proptest` (layout rules), `cargo-fuzz` (NTFS parser), `ntfs` crate to cross-check the parser, `divan` for micro-benchmarks, `hyperfine` against dua/gdu/WizTree |
 
 The MFT parser should be hand-written rather than built on the `ntfs`
@@ -356,6 +440,7 @@ quickspace/
 |   |-- qs-proto/               # binary protocol between app and elevated helper
 |   |-- qs-treemap/             # squarified layout (sizes in, rectangles out)
 |   |-- qs-view/                # nested layout of one folder, pruning, binary frame format
+|   |-- qs-advisor/             # scan digest, OpenRouter client, validated cleanup advice (no UI)
 |   `-- qs-cli/                 # headless scanner for benchmarks and debugging
 |-- apps/
 |   |-- desktop/                # Tauri 2 app

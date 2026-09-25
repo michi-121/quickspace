@@ -20,6 +20,7 @@ use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::time::Instant;
 
+use qs_model::filetype::{self, TYPES, Totals, Visit};
 use qs_model::{FLAG_SCANNING, Kind, NodeId, ROOT, Tree};
 use qs_treemap::{Rect, squarify};
 
@@ -72,6 +73,37 @@ pub struct Tile {
     pub size: u64,
     /// Folders: items below, at all depths. Rest: children merged. Otherwise 0.
     pub items: u32,
+    /// A [`filetype`] type: a file's own, a folder's main content (or
+    /// [`filetype::MIXED`]), what a Rest tile's children mostly are. Folders
+    /// and Rest tiles are [`filetype::NONE`] unless the layout had a
+    /// [`TypeIndex`]; links and devices always are.
+    pub ty: u8,
+}
+
+/// The type of every file and the main content of every folder in a finished
+/// tree, so a layout can colour a folder tile it draws closed, or a tile that
+/// merges small files, without reading what is inside.
+///
+/// One byte per node, built by one pass over the tree ([`filetype::fold`]).
+/// It describes the tree as it was built: after a deletion, build a new one.
+pub struct TypeIndex {
+    of: Vec<u8>,
+}
+
+impl TypeIndex {
+    pub fn build(tree: &Tree) -> TypeIndex {
+        let mut of = vec![filetype::NONE; tree.len()];
+        filetype::fold(tree, |visit| match visit {
+            Visit::File(id, kind) => of[id as usize] = kind,
+            Visit::Dir(id, totals) => of[id as usize] = filetype::dominant(totals),
+        });
+        TypeIndex { of }
+    }
+
+    /// The type of `id`: a file's own, or a folder's main content.
+    pub fn of(&self, id: NodeId) -> u8 {
+        self.of.get(id as usize).copied().unwrap_or(filetype::NONE)
+    }
 }
 
 /// Where a folder tile's contents go: below the name strip if the tile is
@@ -88,7 +120,25 @@ pub fn content_rect(r: Rect) -> (Rect, bool) {
 /// Lays out the contents of `folder`, nested, in a `width` by `height`
 /// viewport. Tiles come parents first (breadth first), and within one
 /// folder largest first. An unknown folder or an empty viewport gives no tiles.
-pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64, max_depth: Option<u8>) -> Vec<Tile> {
+pub fn layout(
+    tree: &Tree,
+    folder: NodeId,
+    width: f64,
+    height: f64,
+    max_depth: Option<u8>,
+) -> Vec<Tile> {
+    layout_with(tree, folder, width, height, max_depth, None)
+}
+
+/// [`layout`], with the folders' and merged tiles' types filled in from `types`.
+pub fn layout_with(
+    tree: &Tree,
+    folder: NodeId,
+    width: f64,
+    height: f64,
+    max_depth: Option<u8>,
+    types: Option<&TypeIndex>,
+) -> Vec<Tile> {
     let mut tiles = Vec::new();
     if folder as usize >= tree.len() {
         return tiles;
@@ -112,6 +162,7 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64, max_depth: O
         items.clear();
         let (mut rest_size, mut rest_count, mut rest_last, mut rest_flags) =
             (0u64, 0u32, ROOT, 0u8);
+        let mut rest_types: Totals = [0; TYPES.len()];
         for c in d.children() {
             let n = tree.node(c);
             let size = n.alloc();
@@ -123,6 +174,12 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64, max_depth: O
                 rest_count += 1;
                 rest_last = c;
                 rest_flags |= n.flags() & FLAG_SCANNING;
+                if let Some(types) = types {
+                    let ty = types.of(c);
+                    if let Some(slot) = rest_types.get_mut(ty as usize) {
+                        *slot += size;
+                    }
+                }
             } else {
                 items.push((size, Some(c)));
             }
@@ -149,6 +206,11 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64, max_depth: O
                 header: false,
                 size,
                 items: rest_count,
+                ty: if types.is_some() {
+                    filetype::dominant(&rest_types)
+                } else {
+                    filetype::NONE
+                },
             };
             if let Some(c) = child {
                 let n = tree.node(c);
@@ -161,6 +223,12 @@ pub fn layout(tree: &Tree, folder: NodeId, width: f64, height: f64, max_depth: O
                     Kind::Other => TileKind::Other,
                 };
                 tile.items = if n.kind() == Kind::Dir { n.items() } else { 0 };
+                tile.ty = match (n.kind(), types) {
+                    (Kind::File, Some(types)) => types.of(c),
+                    (Kind::File, None) => filetype::classify(tree.name(c)),
+                    (Kind::Dir, Some(types)) => types.of(c),
+                    _ => filetype::NONE,
+                };
                 if n.kind() == Kind::Dir && !n.children().is_empty() {
                     let (inner, header) = content_rect(t.rect);
                     let next_depth = depth.saturating_add(1);
@@ -189,14 +257,26 @@ pub struct View {
 
 /// Lays out `view` and encodes it with [`encode`], timing the layout.
 pub fn frame(tree: &Tree, view: View, extra: &str) -> Vec<u8> {
+    frame_with(tree, view, None, extra)
+}
+
+/// [`frame`], with folder and merged-tile types from `types` (see [`layout_with`]).
+pub fn frame_with(tree: &Tree, view: View, types: Option<&TypeIndex>, extra: &str) -> Vec<u8> {
     let start = Instant::now();
-    let tiles = layout(tree, view.folder, view.width, view.height, view.max_depth);
+    let tiles = layout_with(
+        tree,
+        view.folder,
+        view.width,
+        view.height,
+        view.max_depth,
+        types,
+    );
     let micros = start.elapsed().as_micros() as u64;
     encode(tree, view, &tiles, micros, extra)
 }
 
-/// Frame magic, "QSV1".
-pub const MAGIC: [u8; 4] = *b"QSV1";
+/// Frame magic, "QSV2".
+pub const MAGIC: [u8; 4] = *b"QSV2";
 
 /// Packs a layout into one buffer that JavaScript reads with typed-array
 /// views, without copying or parsing per tile. Little-endian throughout:
@@ -214,13 +294,14 @@ pub const MAGIC: [u8; 4] = *b"QSV1";
 /// | size      | f64 × n            | [`Tile::size`] (exact below 2^53 bytes) |
 /// | name_end  | u32 × n            | end of each tile's name in `names` (Rest tiles have none) |
 /// | names     | bytes              | names, concatenated; WTF-8 on Windows |
+/// | type      | u8 × n             | [`Tile::ty`], an index into the header's `types` (255: none) |
 ///
 /// Every field after `json_len` starts on a multiple of 8 bytes; the gaps are
 /// zeros. The header is an object with `folder`, `width`, `height`, `tiles`
 /// (n), `names` (bytes), `layout_us`, `size`, `items` and `flags` of the folder,
-/// `path` (its full path), `sep` (the path separator) and `crumbs`
-/// (`[node, name]` pairs from the scan root down to the folder), followed by
-/// the members in `extra`, which must be empty or valid JSON members
+/// `path` (its full path), `sep` (the path separator), `types` (the type ids
+/// that [`Tile::ty`] indexes, [`filetype::TYPES`]) and `crumbs` (`[node, name]`
+/// pairs from the scan root down to the folder), followed by the members in `extra`, which must be empty or valid JSON members
 /// (e.g. `"scan":{...}`).
 pub fn encode(tree: &Tree, view: View, tiles: &[Tile], layout_us: u64, extra: &str) -> Vec<u8> {
     let mut names = Vec::new();
@@ -263,7 +344,14 @@ pub fn encode(tree: &Tree, view: View, tiles: &[Tile], layout_us: u64, extra: &s
     } else {
         header.push_str("\"\"");
     }
-    header.push_str(",\"crumbs\":[");
+    header.push_str(",\"types\":[");
+    for (i, ty) in TYPES.iter().enumerate() {
+        if i > 0 {
+            header.push(',');
+        }
+        json_str(&mut header, ty);
+    }
+    header.push_str("],\"crumbs\":[");
     for (i, &id) in crumbs.iter().rev().enumerate() {
         if i > 0 {
             header.push(',');
@@ -280,7 +368,7 @@ pub fn encode(tree: &Tree, view: View, tiles: &[Tile], layout_us: u64, extra: &s
     header.push('}');
 
     let n = tiles.len();
-    let mut out = Vec::with_capacity(16 + header.len() + n * 44 + names.len() + 64);
+    let mut out = Vec::with_capacity(16 + header.len() + n * 45 + names.len() + 64);
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&(header.len() as u32).to_le_bytes());
     out.extend_from_slice(header.as_bytes());
@@ -308,6 +396,8 @@ pub fn encode(tree: &Tree, view: View, tiles: &[Tile], layout_us: u64, extra: &s
     }
     pad8(&mut out);
     out.extend_from_slice(&names);
+    pad8(&mut out);
+    out.extend(tiles.iter().map(|t| t.ty));
     pad8(&mut out);
     out
 }
@@ -567,7 +657,10 @@ mod tests {
             (tree.len() as u32, 100.0, 100.0),
             (find(&tree, &["notes.txt"]), 100.0, 100.0),
         ] {
-            assert!(layout(&tree, folder, w, h, None).is_empty(), "{folder} {w}x{h}");
+            assert!(
+                layout(&tree, folder, w, h, None).is_empty(),
+                "{folder} {w}x{h}"
+            );
             let view = View {
                 folder,
                 width: w,
@@ -649,7 +742,11 @@ mod tests {
             assert_eq!(name, tree.name(t.node));
             prev_end = end;
         }
-        assert_eq!((names_start + prev_end).next_multiple_of(8), bytes.len());
+        let types_start = (names_start + prev_end).next_multiple_of(8);
+        assert_eq!(types_start + n.next_multiple_of(8), bytes.len());
+        for (i, t) in tiles.iter().enumerate() {
+            assert_eq!(bytes[types_start + i], t.ty);
+        }
 
         // Crumbs run from the scan root down to the folder.
         let bytes = frame(&tree, View { folder: a, ..view }, "");
@@ -661,6 +758,78 @@ mod tests {
             )),
             "{header}"
         );
+    }
+
+    fn ty_of(tree: &Tree, tiles: &[Tile], name: &str) -> u8 {
+        tiles
+            .iter()
+            .find(|t| t.kind != TileKind::Rest && tree.name(t.node) == name.as_bytes())
+            .unwrap_or_else(|| panic!("no tile named {name}"))
+            .ty
+    }
+
+    fn type_id(name: &str) -> u8 {
+        TYPES.iter().position(|t| *t == name).unwrap() as u8
+    }
+
+    #[test]
+    fn tiles_carry_their_type() {
+        let tree = sample();
+        let types = TypeIndex::build(&tree);
+        let tiles = layout_with(&tree, ROOT, 900.0, 700.0, None, Some(&types));
+        assert_eq!(ty_of(&tree, &tiles, "p3.jpg"), type_id("image"));
+        assert_eq!(ty_of(&tree, &tiles, "notes.txt"), type_id("code"));
+        assert_eq!(
+            ty_of(&tree, &tiles, "photos"),
+            type_id("image"),
+            "a folder is what it mostly holds"
+        );
+        assert_eq!(
+            ty_of(&tree, &tiles, "big"),
+            filetype::OTHER,
+            "extensionless files are unrecognised"
+        );
+
+        // Without an index files still know their type; folders don't.
+        let plain = layout(&tree, ROOT, 900.0, 700.0, None);
+        assert_eq!(ty_of(&tree, &plain, "p3.jpg"), type_id("image"));
+        assert_eq!(ty_of(&tree, &plain, "photos"), filetype::NONE);
+    }
+
+    #[test]
+    fn merged_tiles_take_the_type_of_what_they_merge() {
+        let mut kids: Vec<Spec> = (0..1000)
+            .map(|i| file(&format!("f{i}.log"), 4096))
+            .collect();
+        kids.push(file("huge.iso", 1 << 40));
+        let tree = build(vec![dir("cache", kids)]);
+        let cache = find(&tree, &["cache"]);
+        let types = TypeIndex::build(&tree);
+
+        let rest_ty = |types: Option<&TypeIndex>| {
+            let tiles = layout_with(&tree, cache, 1920.0, 1080.0, None, types);
+            tiles.iter().find(|t| t.kind == TileKind::Rest).unwrap().ty
+        };
+        assert_eq!(rest_ty(Some(&types)), type_id("temp"));
+        assert_eq!(rest_ty(None), filetype::NONE);
+    }
+
+    #[test]
+    fn frame_headers_name_the_types() {
+        let tree = sample();
+        let view = View {
+            folder: ROOT,
+            width: 100.0,
+            height: 100.0,
+            max_depth: None,
+        };
+        let bytes = frame(&tree, view, "");
+        let (header, _) = split_header(&bytes);
+        assert!(
+            header.contains(r#""types":["video","image","audio","#),
+            "{header}"
+        );
+        assert!(header.contains(r#""other","mixed"],"crumbs""#), "{header}");
     }
 
     #[test]

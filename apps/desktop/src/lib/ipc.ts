@@ -8,6 +8,8 @@ export interface View {
   width: number;
   height: number;
   max_depth?: number;
+  /** Ask for file types on folder and merged tiles too (needs a finished scan; costs one pass over the tree the first time). */
+  types?: boolean;
 }
 
 /** Which scanner ran: the NTFS MFT reader or the folder walker, and why. */
@@ -48,6 +50,8 @@ export interface FrameHeader {
   flags: number;
   sep: string;
   path: string;
+  /** The type ids that `Frame.types` indexes, in order. */
+  types: string[];
   /** [node, name] from the scan root down to the folder. */
   crumbs: [number, string][];
   /** Present on frames sent while scanning. */
@@ -60,7 +64,9 @@ export const FLAG_READ_ERROR = 1;
 /** Still being scanned: the size so far is a lower bound. Rest tiles: some merged folder is. */
 export const FLAG_SCANNING = 8;
 
-const MAGIC = 0x3156_5351; // "QSV1" little-endian
+const MAGIC = 0x3256_5351; // "QSV2" little-endian
+/** `Frame.types` value for a tile whose type wasn't worked out. */
+export const NO_TYPE = 255;
 const utf8 = new TextDecoder();
 const align8 = (n: number) => (n + 7) & ~7;
 
@@ -77,6 +83,8 @@ export class Frame {
   readonly size: Float64Array;
   readonly nameEnd: Uint32Array;
   readonly names: Uint8Array;
+  /** Per tile, an index into `header.types` (`NO_TYPE`: unknown). */
+  readonly types: Uint8Array;
   /** Tiles in the view folder itself are 0..topCount; a folder tile's are childStart..+childCount. */
   readonly topCount: number;
   readonly childStart: Uint32Array;
@@ -106,6 +114,8 @@ export class Frame {
     this.nameEnd = new Uint32Array(buf, off + 8 * n, n);
     off = align8(off + 12 * n);
     this.names = new Uint8Array(buf, off, this.header.names);
+    off = align8(off + this.header.names);
+    this.types = new Uint8Array(buf, off, n);
 
     // Siblings are adjacent and parents come first, so one pass finds every range.
     this.childStart = new Uint32Array(n);
@@ -139,6 +149,32 @@ export class Frame {
   }
   hasHeader(i: number): boolean {
     return ((this.meta[i] >>> 24) & 1) === 1;
+  }
+
+  /** The type id of tile `i` (`header.types`), or null when it wasn't worked out. */
+  typeId(i: number): string | null {
+    return this.header.types[this.types[i]] ?? null;
+  }
+
+  /** Extension of a file tile in lower case, without the dot; '' if it has none. Reads the bytes directly: this runs over every tile. */
+  extension(i: number): string {
+    const start = i === 0 ? 0 : this.nameEnd[i - 1];
+    const end = this.nameEnd[i];
+    let dot = -1;
+    for (let k = end - 1; k > start; k--) {
+      if (this.names[k] === 0x2e) {
+        dot = k;
+        break;
+      }
+    }
+    if (dot < 0 || end - dot > 13) return '';
+    let ext = '';
+    for (let k = dot + 1; k < end; k++) {
+      const b = this.names[k];
+      if (b > 0x7f) return ''; // not an extension the table could know
+      ext += String.fromCharCode(b >= 0x41 && b <= 0x5a ? b + 32 : b);
+    }
+    return ext;
   }
 
   name(i: number): string {
@@ -249,6 +285,111 @@ export interface Deleted {
  * the delete must land on the file the user was actually looking at.
  */
 export const deleteToTrash = (node: number) => invoke<Deleted>('delete_to_trash', { node });
+
+// The cleanup advisor. The API key stays in Rust: the webview can save one and
+// see the last four characters of what is saved, never read it back.
+
+export interface AdvisorSettings {
+  has_key: boolean;
+  /** "…" and the last four characters of the saved key. */
+  key_hint: string | null;
+  /** Where the key is kept, in words, for the settings text. */
+  storage: string;
+  /** The model in use: the chosen one, or the default. */
+  model: string;
+  default_model: string;
+  /** The user has seen what an analysis sends and agreed. */
+  consented: boolean;
+}
+
+export interface KeyCheck {
+  /** OpenRouter answered and accepted the key. */
+  verified: boolean;
+  label: string | null;
+  /** US dollars spent with this key, and its limit, if it has one. */
+  usage: number | null;
+  limit: number | null;
+  is_free_tier: boolean | null;
+  /** Why it couldn't be checked, when it couldn't. */
+  note: string | null;
+}
+
+export interface ModelInfo {
+  id: string;
+  name: string;
+  context: number;
+  /** US dollars per million tokens. */
+  prompt_per_m: number;
+  completion_per_m: number;
+}
+
+export interface Preview {
+  /** Exactly the text an analysis sends. */
+  payload: string;
+  candidates: number;
+  approx_tokens: number;
+  model: string;
+}
+
+export type Risk = 'safe' | 'low' | 'medium' | 'high';
+/** How sure the model says it is about what the item is and what removing it does. */
+export type Confidence = 'high' | 'medium' | 'low';
+export type AdviceAction = 'delete' | 'review' | 'move_or_archive' | 'use_system_tool';
+export type AdviceCategory =
+  | 'cache'
+  | 'temp'
+  | 'build_or_dependencies'
+  | 'logs_and_dumps'
+  | 'installers_and_images'
+  | 'old_downloads'
+  | 'virtual_disk'
+  | 'media'
+  | 'system'
+  | 'other';
+
+/** One recommendation: an `Item` (same fields, so it can go to the delete dialog) plus the advice. */
+export interface Recommendation extends Item {
+  /** The folder holding it, for "show in treemap". */
+  parent: number;
+  age_days: number | null;
+  title: string;
+  reason: string;
+  /** What happens to the user if it is removed. */
+  impact: string;
+  how_to: string | null;
+  category: AdviceCategory;
+  action: AdviceAction;
+  risk: Risk;
+  confidence: Confidence;
+  /** The advisor never offers to delete it from the panel. */
+  protected: boolean;
+}
+
+export interface Analysis {
+  summary: string;
+  recommendations: Recommendation[];
+  tips: string[];
+  /** Size of the recommended safe or low-risk deletions, nested ones counted once. */
+  reclaimable_bytes: number;
+  model: string;
+  usage: { prompt_tokens: number; completion_tokens: number; cost: number | null } | null;
+  /** How many items the model was shown. */
+  candidates: number;
+}
+
+export const advisorSettings = () => invoke<AdvisorSettings>('advisor_settings');
+export const advisorSave = (update: { model?: string; consented?: boolean }) =>
+  invoke<void>('advisor_save', { update });
+/** Checks the key with OpenRouter and saves it. Rejects if OpenRouter refuses the key. */
+export const advisorSetKey = (key: string) => invoke<KeyCheck>('advisor_set_key', { key });
+export const advisorCheckKey = () => invoke<KeyCheck>('advisor_check_key');
+export const advisorClearKey = () => invoke<void>('advisor_clear_key');
+export const advisorModels = (refresh = false) => invoke<ModelInfo[]>('advisor_models', { refresh });
+/** What an analysis would send, without sending it. */
+export const advisorPreview = () => invoke<Preview>('advisor_preview');
+/** Rejects with "cancelled" if cancelled or if a new scan replaced the tree meanwhile. */
+export const advisorAnalyze = () => invoke<Analysis>('advisor_analyze', { model: null });
+export const advisorCancel = () => invoke<void>('advisor_cancel');
 
 export const cancelScan = () => invoke<void>('cancel_scan');
 export const pickFolder = () => invoke<string | null>('pick_folder');

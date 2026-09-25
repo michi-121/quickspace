@@ -255,6 +255,7 @@ fn time_layouts(tree: &Tree, width: f64, height: f64) {
             folder: id,
             width,
             height,
+            max_depth: None,
         };
         let mut runs: Vec<Duration> = Vec::new();
         let mut bytes = 0;
@@ -264,7 +265,7 @@ fn time_layouts(tree: &Tree, width: f64, height: f64) {
             runs.push(start.elapsed());
         }
         runs.sort();
-        let tiles = qs_view::layout(tree, id, width, height).len();
+        let tiles = qs_view::layout(tree, id, width, height, view.max_depth).len();
         println!(
             "  {:>5.2} ms  {:>7}  {:>9}  {:>9}  {}",
             runs[runs.len() / 2].as_secs_f64() * 1e3,

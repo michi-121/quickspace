@@ -4,6 +4,8 @@
   import { FLAG_SCANNING, type Frame, type ScanEngine, type ScanProgress, type ScanSummary } from './lib/ipc';
   import { bytes, count, millis } from './lib/format';
   import Treemap from './lib/treemap/Treemap.svelte';
+  import AdvisorPanel from './lib/advisor/AdvisorPanel.svelte';
+  import SettingsDialog from './lib/advisor/SettingsDialog.svelte';
   import {
     COLOR_MODES,
     SIZE_RAMP_TICKS,
@@ -18,7 +20,13 @@
   let scanning = $state(false);
   let progress = $state.raw<ScanProgress | null>(null);
   let summary = $state.raw<ScanSummary | null>(null);
+  /** What the footer says about the last thing that happened, and whether it went wrong. */
   let message = $state('');
+  let failed = $state(false);
+
+  function say(text: string, error = false) {
+    [message, failed] = [text, error];
+  }
   let places = $state<string[]>([]);
   let colorMode = $state<ColorMode>('branch');
   let exporting = $state(false);
@@ -27,6 +35,12 @@
   let doomed = $state.raw<ipc.Item | null>(null);
   let deleting = $state(false);
   let confirm = $state.raw<HTMLDialogElement | null>(null);
+  /** The AI advice panel: its settings, its last result, and what has been deleted since the scan. */
+  let advisor = $state.raw<ipc.AdvisorSettings | null>(null);
+  let analysis = $state.raw<ipc.Analysis | null>(null);
+  let deleted = $state.raw<ipc.Deleted[]>([]);
+  let panelOpen = $state(false);
+  let settingsDialog = $state.raw<SettingsDialog | null>(null);
   /** Last navigation: Rust layout time and click-to-screen time. */
   let timing = $state.raw<{ layoutMs: number; totalMs: number } | null>(null);
 
@@ -57,10 +71,20 @@
   let typeTotals = $derived(frame && colorMode === 'type' ? categoryTotals(frame) : []);
 
   onMount(async () => {
+    loadAdvisor();
     [places, manager] = await Promise.all([ipc.places(), ipc.fileManager()]);
     const initial = await ipc.startupPath();
     if (initial) startScan(initial);
   });
+
+  /** Reads the advisor's saved settings; the panel works without them, showing the setup step. */
+  async function loadAdvisor() {
+    try {
+      advisor = await ipc.advisorSettings();
+    } catch (e) {
+      say(`Couldn't read the AI advice settings: ${e}`, true);
+    }
+  }
 
   async function startScan(target: string) {
     target = target.trim();
@@ -68,7 +92,10 @@
     path = target;
     map?.resetZoom();
     const token = ++scanToken;
-    [scanning, message, progress, summary, frame, timing] = [true, '', null, null, null, null];
+    // Advice describes one scan: node ids from an earlier one would name other items.
+    [analysis, deleted] = [null, []];
+    [scanning, progress, summary, frame, timing] = [true, null, null, null, null];
+    say('');
     view = { ...view, folder: 0 };
     try {
       const result = await ipc.scan(target, { ...view, max_depth: maxDepth }, (f) => {
@@ -84,7 +111,8 @@
       if (token !== scanToken) return;
       scanning = false;
       frame = null;
-      message = e === 'cancelled' ? 'Scan stopped.' : String(e);
+      if (e === 'cancelled') say('Scan stopped.');
+      else say(String(e), true);
     }
   }
 
@@ -97,7 +125,7 @@
     }
     inflight = true;
     try {
-      const f = await ipc.layout({ ...view, max_depth: maxDepth });
+      const f = await ipc.layout({ ...view, max_depth: maxDepth, types: colorMode === 'type' });
       if (f && !scanning) frame = f;
     } catch {
       // Nothing scanned yet.
@@ -107,6 +135,13 @@
       again = false;
       requestLayout();
     }
+  }
+
+  /** Folder and merged tiles only know their type in a frame asked for with types, so switching to it lays out again. */
+  function setColorMode(mode: ColorMode) {
+    if (mode === colorMode) return;
+    colorMode = mode;
+    if (mode === 'type' && !scanning) requestLayout();
   }
 
   function navigate(folder: number) {
@@ -154,9 +189,9 @@
       const detail = `${bytes(frame.header.size)} · ${count(frame.header.items)} items${partial ? ' so far' : ''}`;
       const png = await map.toPng(frame.header.path, `${detail} · ${new Date().toLocaleDateString()}`);
       const saved = await ipc.exportPng(png);
-      message = saved ? `Saved ${saved}` : '';
+      say(saved ? `Saved ${saved}` : '');
     } catch (e) {
-      message = `Couldn't save the image: ${e}`;
+      say(`Couldn't save the image: ${e}`, true);
     }
     exporting = false;
   }
@@ -165,22 +200,21 @@
     try {
       await ipc.reveal(node);
     } catch (e) {
-      message = String(e);
+      say(String(e), true);
     }
   }
 
   /** Opens the confirmation. Nothing is deleted until it is confirmed. */
   function askDelete(item: ipc.Item) {
     doomed = item;
-    if (!confirm) {
-      message = 'DIAG: dialog ref is null';
-      return;
-    }
     try {
+      if (!confirm) throw new Error('the dialog is missing');
       confirm.showModal();
-      message = `DIAG: showModal ok, open=${confirm.open}`;
     } catch (e) {
-      message = `DIAG: showModal threw ${e}`;
+      // Without the confirmation there is no delete, and a stale `doomed`
+      // would keep the keyboard shortcuts switched off.
+      doomed = null;
+      say(`Couldn't open the delete confirmation: ${e}`, true);
     }
   }
 
@@ -190,12 +224,13 @@
     const item = doomed;
     try {
       const gone = await ipc.deleteToTrash(item.node);
-      message = `Moved ${gone.path} to the Recycle Bin · ${bytes(gone.size)} freed`;
+      deleted = [...deleted, gone];
+      say(`Moved ${gone.path} to the Recycle Bin · ${bytes(gone.size)} freed`);
       // Standing inside what just went: step out to the folder that held it.
       if (crumbs.some(([node]) => node === item.node)) view = { ...view, folder: gone.parent };
       requestLayout();
     } catch (e) {
-      message = `Couldn't delete ${item.path}: ${e}`;
+      say(`Couldn't delete ${item.path}: ${e}`, true);
     }
     deleting = false;
     confirm?.close();
@@ -228,8 +263,9 @@
 
   function keydown(e: KeyboardEvent) {
     // The confirmation is modal: navigating or zooming behind it would change
-    // what the map shows while the dialog still names the old item.
-    if (doomed) return;
+    // what the map shows while the dialog still names the old item. The same
+    // goes for any other dialog: its buttons and fields must keep their keys.
+    if (doomed || document.querySelector('dialog[open]')) return;
     const typing = e.target instanceof HTMLInputElement;
     if ((e.key === 'Backspace' && !typing) || (e.altKey && e.key === 'ArrowLeft')) {
       e.preventDefault();
@@ -270,6 +306,13 @@
       title="Save the treemap as it looks now, as a PNG"
       onclick={exportImage}>{exporting ? 'Saving…' : 'Export image'}</button
     >
+    <button
+      type="button"
+      class:toggled={panelOpen}
+      aria-pressed={panelOpen}
+      title="Ask an AI model what could be cleaned up"
+      onclick={() => (panelOpen = !panelOpen)}>AI advice</button
+    >
   </header>
 
   <nav aria-label="Folder path">
@@ -299,7 +342,7 @@
       </div>
       <div class="modes" role="group" aria-label="Colour tiles by">
         {#each COLOR_MODES as m (m.id)}
-          <button class="mode" class:on={colorMode === m.id} title={m.hint} onclick={() => (colorMode = m.id)}>
+          <button class="mode" class:on={colorMode === m.id} title={m.hint} onclick={() => setColorMode(m.id)}>
             {m.label}
           </button>
         {/each}
@@ -307,6 +350,7 @@
     </div>
   </nav>
 
+  <div class="content">
   <section class="map">
     <Treemap
       bind:this={map}
@@ -321,8 +365,13 @@
       onpaint={painted}
     />
 
-    {#if frame && frame.count > 0 && colorMode !== 'branch'}
-      <div class="legend" title="Covers the tiles on screen; items merged into a “small items” tile aren’t counted.">
+    {#if frame && frame.count > 0 && (colorMode === 'size' || (colorMode === 'type' && typeTotals.length > 0))}
+      <div
+        class="legend"
+        title={colorMode === 'size'
+          ? 'Covers the tiles on screen; items merged into a “small items” tile aren’t counted.'
+          : 'A file is coloured by its own type. A folder shown closed, or a tile of merged small items, is coloured by the type that makes up most of its space (Mixed if none reaches half). Covers the tiles on screen.'}
+      >
         {#if colorMode === 'size'}
           <div class="ramp" style:background={sizeRampCss()}></div>
           <div class="ticks">
@@ -330,11 +379,12 @@
           </div>
         {:else}
           {#each typeTotals as row (row.category.id)}
-            <div class="row">
+            <div class="row" title={row.category.hint || undefined}>
               <span class="swatch" style:background={categoryCss(row.category)}></span>
               <span class="label">{row.category.label}</span>
               <span class="amount">{bytes(row.bytes)}</span>
             </div>
+            {#if row.detail}<div class="detail">{row.detail}</div>{/if}
           {/each}
         {/if}
       </div>
@@ -362,6 +412,26 @@
       </div>
     {/if}
   </section>
+
+  <!-- Always mounted, so a running analysis and its result survive closing the panel. -->
+  <div class="side" class:open={panelOpen}>
+    <AdvisorPanel
+      settings={advisor}
+      ready={summary !== null && !scanning}
+      bind:analysis
+      {deleted}
+      {manager}
+      onsettingschanged={loadAdvisor}
+      onopensettings={() => settingsDialog?.open()}
+      onclose={() => (panelOpen = false)}
+      onshow={navigate}
+      onreveal={reveal}
+      ondelete={askDelete}
+    />
+  </div>
+  </div>
+
+  <SettingsDialog bind:this={settingsDialog} settings={advisor} onchange={loadAdvisor} />
 
   <!-- Nothing here deletes anything until "Move to Recycle Bin" is pressed.
        Cancel comes first in the DOM, so it takes focus when the dialog opens
@@ -400,7 +470,7 @@
         title={engineTitle(engine)}>{engineLabel(engine)}</span
       >
     {/if}
-    <span class:error={message && message !== 'Scan stopped.'}>
+    <span class:error={failed}>
       {#if scanning && progress?.fraction !== undefined}
         {#if progress.fraction < 1}
           Reading the MFT · {Math.floor(progress.fraction * 100)}% · {count(progress.files)} files · {count(progress.dirs)}
@@ -613,10 +683,34 @@
     margin-left: auto;
     padding-left: 14px;
   }
+  /* What the unrecognised files are called, under the "Other" row. */
+  .legend .detail {
+    max-width: 220px;
+    margin: -2px 0 3px 17px;
+    font-size: 10.5px;
+    line-height: 1.3;
+  }
+  .content {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+  }
   .map {
     position: relative;
     flex: 1;
+    min-width: 0;
     min-height: 0;
+  }
+  .side {
+    display: none;
+    min-height: 0;
+  }
+  .side.open {
+    display: flex;
+  }
+  header button.toggled {
+    background: #2b3340;
+    border-color: var(--accent);
   }
   .empty {
     position: absolute;
