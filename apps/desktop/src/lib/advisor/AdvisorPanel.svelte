@@ -156,6 +156,98 @@
     return deleted.some((d) => d.path === rec.path || rec.path.startsWith(d.path.endsWith(sep) ? d.path : d.path + sep));
   }
 
+  // Sorting and filtering the list. The sort is remembered; the filters are for
+  // one answer and go when a new one arrives, since its categories may differ.
+  type Sort = 'suggested' | 'size' | 'risk' | 'confidence' | 'age';
+  const SORTS: Record<Sort, string> = {
+    suggested: 'Suggested order',
+    size: 'Largest first',
+    risk: 'Safest first',
+    confidence: 'Most confident first',
+    age: 'Oldest first',
+  };
+  const SORT_KEY = 'quickspace.advisor.sort';
+  const RISK_ORDER: Risk[] = ['safe', 'low', 'medium', 'high'];
+  const CONFIDENCE_ORDER: Confidence[] = ['high', 'medium', 'low'];
+
+  function loadSort(): Sort {
+    try {
+      const saved = localStorage.getItem(SORT_KEY);
+      if (saved && saved in SORTS) return saved as Sort;
+    } catch {
+      // Blocked or unreadable storage: the model's order.
+    }
+    return 'suggested';
+  }
+
+  let sort = $state<Sort>(loadSort());
+  $effect(() => {
+    const chosen = sort;
+    try {
+      localStorage.setItem(SORT_KEY, chosen);
+    } catch {
+      // Not remembered this time.
+    }
+  });
+
+  /** Risks to show; none picked shows them all. */
+  let risks = $state<Risk[]>([]);
+  let category = $state<AdviceCategory | 'all'>('all');
+  let deletableOnly = $state(false);
+  let hideRemoved = $state(false);
+
+  $effect.pre(() => {
+    void analysis;
+    clearFilters();
+  });
+
+  let filtering = $derived(risks.length > 0 || category !== 'all' || deletableOnly || hideRemoved);
+
+  function clearFilters() {
+    risks = [];
+    category = 'all';
+    deletableOnly = false;
+    hideRemoved = false;
+  }
+
+  function toggleRisk(risk: Risk) {
+    risks = risks.includes(risk) ? risks.filter((r) => r !== risk) : [...risks, risk];
+  }
+
+  const deletable = (rec: Recommendation) => rec.action === 'delete' && !rec.protected;
+
+  /** How many recommendations have each value, for the choices worth offering. */
+  function tally<K extends string>(key: (rec: Recommendation) => K): Map<K, number> {
+    const counts = new Map<K, number>();
+    for (const rec of analysis?.recommendations ?? []) counts.set(key(rec), (counts.get(key(rec)) ?? 0) + 1);
+    return counts;
+  }
+  let riskCounts = $derived(tally((rec) => rec.risk));
+  let categoryCounts = $derived(tally((rec) => rec.category));
+
+  const bySize = (a: Recommendation, b: Recommendation) => b.size - a.size;
+  const COMPARE: Record<Exclude<Sort, 'suggested'>, (a: Recommendation, b: Recommendation) => number> = {
+    size: bySize,
+    risk: (a, b) => RISK_ORDER.indexOf(a.risk) - RISK_ORDER.indexOf(b.risk) || bySize(a, b),
+    confidence: (a, b) =>
+      CONFIDENCE_ORDER.indexOf(a.confidence) - CONFIDENCE_ORDER.indexOf(b.confidence) ||
+      RISK_ORDER.indexOf(a.risk) - RISK_ORDER.indexOf(b.risk) ||
+      bySize(a, b),
+    // Items without an age go last.
+    age: (a, b) => (b.age_days ?? -1) - (a.age_days ?? -1) || bySize(a, b),
+  };
+
+  let shown = $derived.by(() => {
+    const recs = (analysis?.recommendations ?? []).filter(
+      (rec) =>
+        (risks.length === 0 || risks.includes(rec.risk)) &&
+        (category === 'all' || rec.category === category) &&
+        (!deletableOnly || deletable(rec)) &&
+        (!hideRemoved || !gone(rec)),
+    );
+    return sort === 'suggested' ? recs : recs.sort(COMPARE[sort]);
+  });
+
   /** A run costs a cent or so, so digits below the cent matter. */
   const dollars = (n: number) =>
     n === 0 ? '$0.00' : n < 0.0001 ? '< $0.0001' : `$${n.toFixed(n < 0.01 ? 4 : n < 1 ? 3 : 2)}`;
@@ -209,8 +301,61 @@
           {#if freed > 0}<p class="freed">You've freed {bytes(freed)} so far.</p>{/if}
         </section>
 
+        <div class="filters" role="group" aria-label="Sort and filter the recommendations">
+          <div class="line">
+            <label>
+              <span class="muted">Sort</span>
+              <select bind:value={sort}>
+                {#each Object.entries(SORTS) as [value, label]}<option {value}>{label}</option>{/each}
+              </select>
+            </label>
+            {#if categoryCounts.size > 1}
+              <label>
+                <span class="muted">Kind</span>
+                <select bind:value={category}>
+                  <option value="all">All ({analysis.recommendations.length})</option>
+                  {#each Object.entries(CATEGORY) as [value, label]}
+                    {@const n = categoryCounts.get(value as AdviceCategory)}
+                    {#if n}<option {value}>{label} ({n})</option>{/if}
+                  {/each}
+                </select>
+              </label>
+            {/if}
+          </div>
+          {#if riskCounts.size > 1}
+            <div class="line chips" class:picking={risks.length > 0}>
+              {#each RISK_ORDER as risk}
+                {@const n = riskCounts.get(risk)}
+                {#if n}
+                  <button
+                    class="chip risk {risk}"
+                    class:on={risks.includes(risk)}
+                    aria-pressed={risks.includes(risk)}
+                    title="Show only these; pick several to combine"
+                    onclick={() => toggleRisk(risk)}>{RISK[risk]} <span class="n">{n}</span></button
+                  >
+                {/if}
+              {/each}
+            </div>
+          {/if}
+          <div class="line">
+            <label class="check"><input type="checkbox" bind:checked={deletableOnly} /> Can be deleted here</label>
+            {#if deleted.length}
+              <label class="check"><input type="checkbox" bind:checked={hideRemoved} /> Hide removed</label>
+            {/if}
+          </div>
+          {#if filtering}
+            <p class="muted showing">
+              {shown.length
+                ? `Showing ${shown.length} of ${analysis.recommendations.length}`
+                : 'Nothing matches these filters.'}
+              <button class="link" onclick={clearFilters}>Clear filters</button>
+            </p>
+          {/if}
+        </div>
+
         <ol class="recs">
-          {#each analysis.recommendations as rec (rec.node)}
+          {#each shown as rec (rec.node)}
             {@const removed = gone(rec)}
             <li class="rec" class:removed>
               <div class="top">
@@ -236,7 +381,7 @@
                     Show in treemap
                   </button>
                   <button onclick={() => onreveal(rec.node)}>Reveal in {manager}</button>
-                  {#if rec.action === 'delete' && !rec.protected}
+                  {#if deletable(rec)}
                     <button class="danger" onclick={() => ondelete(asItem(rec))}>Move to Recycle Bin…</button>
                   {/if}
                 </div>
@@ -444,6 +589,75 @@
   }
   .freed {
     color: var(--accent);
+  }
+  .filters {
+    display: grid;
+    gap: 6px;
+    margin-bottom: 10px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--line);
+  }
+  .line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+  }
+  .line label {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  select {
+    max-width: 190px;
+    padding: 3px 6px;
+    border-radius: 5px;
+    border: 1px solid var(--line);
+    background: #262a31;
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+  }
+  select:focus-visible,
+  .chip:focus-visible {
+    outline: 1px solid var(--accent);
+  }
+  .check {
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .check input {
+    margin: 0;
+    accent-color: var(--accent);
+  }
+  .chips {
+    gap: 5px;
+  }
+  /* Two classes, so these beat the .risk badge's border and shape. */
+  .risk.chip {
+    padding: 1px 8px;
+    border-radius: 10px;
+    border-color: var(--line);
+    background: none;
+  }
+  .risk.chip:hover:not(:disabled) {
+    background: #ffffff10;
+  }
+  .risk.chip.on {
+    border-color: currentColor;
+    background: #ffffff14;
+  }
+  /* Once some are picked, the rest read as hidden. */
+  .chips.picking .chip:not(.on) {
+    opacity: 0.5;
+  }
+  .chip .n {
+    color: var(--muted);
+  }
+  .showing {
+    margin: 0;
   }
   .recs {
     display: grid;
