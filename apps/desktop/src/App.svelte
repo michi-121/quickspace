@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { flushSync, onMount } from 'svelte';
   import * as ipc from './lib/ipc';
   import { FLAG_SCANNING, type Frame, type ScanEngine, type ScanProgress, type ScanSummary } from './lib/ipc';
   import { bytes, count, millis } from './lib/format';
   import Treemap from './lib/treemap/Treemap.svelte';
   import AdvisorPanel from './lib/advisor/AdvisorPanel.svelte';
   import SettingsDialog from './lib/advisor/SettingsDialog.svelte';
+  import Icon from './lib/ui/Icon.svelte';
+  import Segments from './lib/ui/Segments.svelte';
+  import WhatsNew from './lib/WhatsNew.svelte';
   import {
     COLOR_MODES,
     MAX_ZOOM,
@@ -35,10 +38,13 @@
   let manager = $state('file manager');
   /** The item the confirmation dialog is asking about; null when it is closed. */
   let doomed = $state.raw<ipc.Item | null>(null);
+  /** The same, but kept while the dialog goes, so it doesn't empty on the way out. */
+  let named = $state.raw<ipc.Item | null>(null);
   let deleting = $state(false);
   let confirm = $state.raw<HTMLDialogElement | null>(null);
   /** The AI advice panel: its settings, its last result, and what has been deleted since the scan. */
   let advisor = $state.raw<ipc.AdvisorSettings | null>(null);
+  let claude = $state.raw<ipc.ClaudeStatus | null>(null);
   let analysis = $state.raw<ipc.Analysis | null>(null);
   let deleted = $state.raw<ipc.Deleted[]>([]);
   let panelOpen = $state(false);
@@ -117,6 +123,7 @@
 
   onMount(async () => {
     loadAdvisor();
+    loadClaude();
     [places, manager] = await Promise.all([ipc.places(), ipc.fileManager()]);
     const initial = await ipc.startupPath();
     if (initial) startScan(initial);
@@ -128,6 +135,15 @@
       advisor = await ipc.advisorSettings();
     } catch (e) {
       say(`Couldn't read the AI advice settings: ${e}`, true);
+    }
+  }
+
+  /** Looks for Claude Code. Starts it for its version and sign-in, so not on every settings change. */
+  async function loadClaude() {
+    try {
+      claude = await ipc.advisorClaudeStatus();
+    } catch (e) {
+      claude = { ...ipc.NO_CLAUDE, problem: String(e) };
     }
   }
 
@@ -283,7 +299,8 @@
 
   /** Opens the confirmation. Nothing is deleted until it is confirmed. */
   function askDelete(item: ipc.Item) {
-    doomed = item;
+    // Drawn before it opens: Cancel can only take the focus once it is there.
+    flushSync(() => (doomed = named = item));
     try {
       if (!confirm) throw new Error('the dialog is missing');
       confirm.showModal();
@@ -319,6 +336,14 @@
     not_local: 'not a local drive',
     failed: 'MFT failed',
   };
+
+  /** How fast the last view was, for whoever hovers the footer. */
+  let speed = $derived(
+    frame
+      ? `${count(frame.count)} tiles · ${bytes(frame.byteLength)} frame · layout ${millis(frame.header.layout_us / 1000)} ms` +
+          (timing ? ` · click to screen ${millis(timing.totalMs)} ms` : '')
+      : undefined,
+  );
 
   function engineLabel(e: ScanEngine): string {
     if (e.method === 'mft') return 'Fast scan · MFT';
@@ -362,82 +387,77 @@
 
 <main>
   <header>
-    <span class="brand">QuickSpace</span>
     <form
       onsubmit={(e) => {
         e.preventDefault();
         startScan(path);
       }}
     >
-      <input bind:value={path} placeholder="Folder to scan, e.g. C:\Users" spellcheck="false" aria-label="Folder to scan" />
-      <button type="button" onclick={browse}>Browse…</button>
+      <div class="target">
+        <Icon name="folder" />
+        <input class="field" bind:value={path} placeholder="Folder or drive to scan, e.g. C:\Users" spellcheck="false" aria-label="Folder to scan" />
+      </div>
+      <button type="button" class="btn" onclick={browse}>Browse…</button>
       {#if scanning}
-        <button type="button" class="stop" onclick={() => ipc.cancelScan()}>Stop</button>
+        <button type="button" class="btn" onclick={() => ipc.cancelScan()}>Stop</button>
       {:else}
-        <button type="submit" class="primary" disabled={!path.trim()}>Scan</button>
+        <button type="submit" class="btn primary" disabled={!path.trim()}>Scan</button>
       {/if}
     </form>
     <button
       type="button"
+      class="icon-btn"
       disabled={!frame || frame.count === 0 || exporting}
-      title="Save the treemap as it looks now, as a PNG"
-      onclick={exportImage}>{exporting ? 'Saving…' : 'Export image'}</button
+      title={exporting ? 'Saving…' : 'Save the treemap as it looks now, as a picture'}
+      aria-label="Save as a picture"
+      onclick={exportImage}><Icon name="image" size={18} /></button
     >
     <button
       type="button"
-      class:toggled={panelOpen}
+      class="btn"
+      class:on={panelOpen}
       aria-pressed={panelOpen}
       title="Ask an AI model what could be cleaned up"
-      onclick={() => (panelOpen = !panelOpen)}>Analyse</button
+      onclick={() => (panelOpen = !panelOpen)}><Icon name="advice" />Advice</button
     >
   </header>
 
+  {#if frame}
   <nav aria-label="Folder path">
     <div class="crumbs">
-      {#if crumbs.length}
-        <button
-          class="home"
-          disabled={crumbs.length === 1 && !(map?.zoomedIn() ?? false)}
-          title="Back to the whole {crumbs[0][1]} view (Home)"
-          aria-label="Whole drive"
-          onclick={fullView}>⌂</button
-        >
-      {/if}
+      <button
+        class="icon-btn"
+        disabled={crumbs.length === 1 && !(map?.zoomedIn() ?? false)}
+        title="Back to the whole {crumbs[0]?.[1]} view (Home)"
+        aria-label="Whole drive"
+        onclick={fullView}><Icon name="home" /></button
+      >
       {#each crumbs as [node, name], i (node)}
-        {#if i > 0}<span class="chevron">›</span>{/if}
+        {#if i > 0}<span class="chevron"><Icon name="right" size={12} /></span>{/if}
         <button class="crumb" disabled={i === crumbs.length - 1} onclick={() => navigate(node)}>{name}</button>
       {/each}
     </div>
     <div class="right">
-      {#if frame}
-        <span class="total">{bytes(frame.header.size)} · {count(frame.header.items)} items{partial ? ' so far' : ''}</span>
-      {/if}
-      <div class="modes" role="group" aria-label="Level of detail">
-        <button class="mode" disabled={maxDepth <= 1} title="Less detail (group folders earlier)" onclick={lessDetail}>Less</button>
-        <span class="mode on" style="cursor:default" title="Level of detail">Detail {maxDepth}</span>
-        <button class="mode" disabled={maxDepth >= 10} title="More detail (draw deeper folders)" onclick={moreDetail}>More</button>
+      <span class="total">{bytes(frame.header.size)} · {count(frame.header.items)} items{partial ? ' so far' : ''}</span>
+      <div class="detail" role="group" aria-label="Level of detail">
+        <button class="icon-btn" disabled={maxDepth <= 1} title="Less detail: group folders earlier" aria-label="Less detail" onclick={lessDetail}><Icon name="minus" size={13} /></button>
+        <span title="How many folders deep the treemap draws">Detail {maxDepth}</span>
+        <button class="icon-btn" disabled={maxDepth >= 10} title="More detail: draw deeper folders" aria-label="More detail" onclick={moreDetail}><Icon name="plus" size={13} /></button>
       </div>
-      <div class="modes" role="group" aria-label="Colour tiles by">
-        {#each COLOR_MODES as m (m.id)}
-          <button class="mode" class:on={colorMode === m.id} title={m.hint} onclick={() => setColorMode(m.id)}>
-            {m.label}
-          </button>
-        {/each}
-      </div>
+      <Segments label="Colour tiles by" options={COLOR_MODES} value={colorMode} onchange={setColorMode} />
       {#if legendId}
         {@const id = legendId}
-        <div class="modes" role="group" aria-label="Legend">
-          <button
-            class="mode"
-            class:on={!legends[id].hidden}
-            aria-pressed={!legends[id].hidden}
-            title={legends[id].hidden ? 'Show the legend' : 'Hide the legend'}
-            onclick={() => (legends[id].hidden = !legends[id].hidden)}>Legend</button
-          >
-        </div>
+        <button
+          class="btn small"
+          class:on={!legends[id].hidden}
+          aria-pressed={!legends[id].hidden}
+          title={legends[id].hidden ? 'Show the legend' : 'Hide the legend'}
+          onclick={() => (legends[id].hidden = !legends[id].hidden)}>Legend</button
+        >
       {/if}
     </div>
   </nav>
+  {/if}
 
   <div class="content">
   <section class="map">
@@ -457,7 +477,7 @@
 
     {#if legendId && !legends[legendId].hidden}
       {@const id = legendId}
-      <div class="legend">
+      <div class="legend float fx-pop">
         <div class="head">
           <button
             class="fold"
@@ -465,13 +485,13 @@
             title={legends[id].collapsed ? 'Show the legend' : 'Fold the legend up to its title'}
             onclick={() => (legends[id].collapsed = !legends[id].collapsed)}
           >
-            <span class="caret">{legends[id].collapsed ? '▸' : '▾'}</span>{LEGENDS[id]}
+            <span class="caret" class:shut={legends[id].collapsed}><Icon name="down" size={11} /></span>{LEGENDS[id]}
           </button>
           <button
             class="close"
             title="Hide the legend (the Legend button beside the colour modes brings it back)"
             aria-label="Hide the legend"
-            onclick={() => (legends[id].hidden = true)}>✕</button
+            onclick={() => (legends[id].hidden = true)}><Icon name="close" size={11} /></button
           >
         </div>
         {#if !legends[id].collapsed}
@@ -504,21 +524,24 @@
     {#if !frame || frame.count === 0}
       <div class="empty">
         {#if scanning && (!frame || partial)}
-          <p>
-            Scanning {frame?.header.path ?? path}…
-            {#if progress?.fraction !== undefined}{Math.floor(progress.fraction * 100)}%{/if}
-          </p>
+          <p class="fx-appear">Scanning {frame?.header.path ?? path}…</p>
+          <div class="bar" class:unknown={progress?.fraction === undefined}>
+            <span style:scale="{progress?.fraction ?? 0.3} 1"></span>
+          </div>
         {:else if frame}
           <p>Nothing in this folder takes up disk space.</p>
         {:else}
-          <h1>Choose a folder to scan</h1>
-          <p>Click a folder in the treemap to open it; Backspace or the breadcrumbs go back up.</p>
+          <h1>What takes up the space?</h1>
+          <p>Pick a drive or folder. Then click a folder in the picture to go into it, and Backspace to go back.</p>
           <div class="places">
             {#each places as place}
-              <button onclick={() => startScan(place)}>{place}</button>
+              <button class="btn place" onclick={() => startScan(place)}
+                ><Icon name={place.length <= 3 ? 'drive' : 'home'} />{place}</button
+              >
             {/each}
-            <button onclick={browse}>Browse…</button>
+            <button class="btn place" onclick={browse}><Icon name="folder" />Browse…</button>
           </div>
+          <WhatsNew settings={advisor} />
         {/if}
       </div>
     {/if}
@@ -528,6 +551,7 @@
   <div class="side" class:open={panelOpen}>
     <AdvisorPanel
       settings={advisor}
+      {claude}
       ready={summary !== null && !scanning}
       bind:analysis
       {deleted}
@@ -542,37 +566,43 @@
   </div>
   </div>
 
-  <SettingsDialog bind:this={settingsDialog} settings={advisor} onchange={loadAdvisor} />
+  <SettingsDialog
+    bind:this={settingsDialog}
+    settings={advisor}
+    {claude}
+    onchange={loadAdvisor}
+    onlook={loadClaude}
+  />
 
   <!-- Nothing here deletes anything until "Move to Recycle Bin" is pressed.
        Cancel comes first in the DOM, so it takes focus when the dialog opens
        and Enter dismisses rather than deletes. -->
   <dialog class="confirm" bind:this={confirm} onclose={() => (doomed = null)}>
-    {#if doomed}
+    {#if named}
       <h2>Move to the Recycle Bin?</h2>
-      <p class="name">{doomed.name}</p>
-      <p class="path">{doomed.path}</p>
+      <p class="name">{named.name}</p>
+      <p class="path">{named.path}</p>
       <p class="meta">
-        {#if doomed.kind === ipc.Kind.Dir}
-          Folder · {count(doomed.items)} items inside · {bytes(doomed.size)} on disk
+        {#if named.kind === ipc.Kind.Dir}
+          Folder · {count(named.items)} items inside · {bytes(named.size)} on disk
         {:else}
-          {bytes(doomed.size)} on disk
+          {bytes(named.size)} on disk
         {/if}
       </p>
-      {#if doomed.kind === ipc.Kind.Dir}
+      {#if named.kind === ipc.Kind.Dir}
         <p class="warn">This folder and everything inside it will be moved.</p>
       {/if}
       <p class="note">It goes to the Recycle Bin, so you can put it back from there.</p>
       <div class="actions">
-        <button onclick={() => confirm?.close()} disabled={deleting}>Cancel</button>
-        <button class="danger" onclick={confirmDelete} disabled={deleting}>
+        <button class="btn" onclick={() => confirm?.close()} disabled={deleting}>Cancel</button>
+        <button class="btn danger" onclick={confirmDelete} disabled={deleting}>
           {deleting ? 'Moving…' : 'Move to Recycle Bin'}
         </button>
       </div>
     {/if}
   </dialog>
 
-  <footer>
+  <footer title={speed}>
     {#if engine}
       <span
         class="engine"
@@ -598,17 +628,10 @@
       {:else if summary}
         {count(summary.files)} files and {count(summary.dirs)} folders in {(summary.elapsed_ms / 1000).toFixed(1)} s
         {#if summary.unreadable}· {count(summary.unreadable)} unreadable{/if}
-        · tree {bytes(summary.tree_bytes)} in memory
       {:else}
         {message}
       {/if}
     </span>
-    {#if frame}
-      <span class="perf">
-        {count(frame.count)} tiles · {bytes(frame.byteLength)} frame · layout {millis(frame.header.layout_us / 1000)} ms
-        {#if timing}· click to screen {millis(timing.totalMs)} ms{/if}
-      </span>
-    {/if}
   </footer>
 </main>
 
@@ -621,14 +644,9 @@
   header {
     display: flex;
     align-items: center;
-    gap: 14px;
-    padding: 8px 12px;
-    background: var(--panel);
+    gap: 8px;
+    padding: 8px 12px 10px;
     border-bottom: 1px solid var(--line);
-  }
-  .brand {
-    font-weight: 600;
-    letter-spacing: 0.02em;
   }
   form {
     display: flex;
@@ -636,48 +654,31 @@
     flex: 1;
     min-width: 0;
   }
-  input {
+  .target {
+    position: relative;
     flex: 1;
     min-width: 0;
-    padding: 5px 8px;
-    border-radius: 5px;
-    border: 1px solid var(--line);
-    background: var(--bg);
+    color: var(--muted);
   }
-  input:focus {
-    outline: 1px solid var(--accent);
+  .target :global(svg) {
+    position: absolute;
+    left: 10px;
+    top: 50%;
+    translate: 0 -50%;
+    pointer-events: none;
   }
-  button {
-    padding: 5px 12px;
-    border-radius: 5px;
-    border: 1px solid var(--line);
-    background: #262a31;
-    cursor: pointer;
-  }
-  button:hover:not(:disabled) {
-    background: #2f343c;
-  }
-  button:disabled {
-    cursor: default;
-    opacity: 0.5;
-  }
-  .primary {
-    background: #2463c4;
-    border-color: #2f72da;
-  }
-  .primary:hover:not(:disabled) {
-    background: #2b6fd6;
-  }
-  .stop {
-    background: #7a2a26;
-    border-color: #93352f;
+  .target input {
+    box-sizing: border-box;
+    width: 100%;
+    padding-left: 34px;
+    color: var(--text);
   }
   nav {
     display: flex;
     align-items: center;
     gap: 2px;
-    min-height: 30px;
-    padding: 0 8px;
+    min-height: 38px;
+    padding: 0 12px 0 8px;
     border-bottom: 1px solid var(--line);
     overflow: hidden;
     white-space: nowrap;
@@ -685,35 +686,25 @@
   .crumbs {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 1px;
     min-width: 0;
     overflow-x: auto;
     scrollbar-width: none;
   }
-  .crumbs::-webkit-scrollbar {
-    display: none;
-  }
-  .home {
-    padding: 1px 7px;
-    margin-right: 4px;
-    border: none;
-    background: none;
-    color: var(--muted);
-    font-size: 15px;
-    line-height: 1;
-  }
-  .home:hover:not(:disabled) {
-    color: var(--text);
-    background: #ffffff10;
-  }
   .crumb {
-    padding: 2px 6px;
+    padding: 3px 6px;
     border: none;
+    border-radius: 6px;
     background: none;
+    cursor: pointer;
+  }
+  .crumb:hover:not(:disabled) {
+    background: var(--hover);
   }
   .crumb:disabled {
     opacity: 1;
     font-weight: 600;
+    cursor: default;
   }
   .chevron {
     color: var(--muted);
@@ -725,41 +716,23 @@
     margin-left: auto;
     padding-left: 12px;
   }
-  .total {
-    color: var(--muted);
-    font-variant-numeric: tabular-nums;
-  }
-  .modes {
-    display: flex;
-    border: 1px solid var(--line);
-    border-radius: 5px;
-    overflow: hidden;
-  }
-  .mode {
-    padding: 2px 9px;
-    border: none;
-    border-radius: 0;
-    background: none;
+  .total,
+  .detail {
     color: var(--muted);
     font-size: 12px;
+    font-variant-numeric: tabular-nums;
   }
-  .mode + .mode {
-    border-left: 1px solid var(--line);
-  }
-  .mode.on {
-    background: #2b3340;
-    color: var(--text);
+  .detail {
+    display: flex;
+    align-items: center;
+    gap: 2px;
   }
   .legend {
     position: absolute;
     left: 12px;
     bottom: 12px;
     z-index: 1;
-    padding: 7px 9px;
-    border-radius: 6px;
-    background: #0d0f13e6;
-    border: 1px solid #ffffff1f;
-    box-shadow: 0 6px 20px #0008;
+    padding: 8px 10px;
     font-size: 11px;
     color: var(--muted);
     font-variant-numeric: tabular-nums;
@@ -775,16 +748,16 @@
     cursor: help;
   }
   .legend .head button {
-    padding: 0 3px;
+    padding: 2px 4px;
     border: none;
-    border-radius: 3px;
+    border-radius: 5px;
     background: none;
     color: var(--muted);
     font-size: 11px;
-    line-height: 1.6;
+    cursor: pointer;
   }
-  .legend .head button:hover:not(:disabled) {
-    background: #ffffff14;
+  .legend .head button:hover {
+    background: var(--hover);
     color: var(--text);
   }
   .legend .head .fold {
@@ -795,13 +768,16 @@
     font-weight: 600;
   }
   .legend .caret {
-    width: 8px;
     color: var(--muted);
+    transition: rotate 0.2s var(--ease-out);
+  }
+  .legend .caret.shut {
+    rotate: -90deg;
   }
   .ramp {
     width: 210px;
     height: 9px;
-    border-radius: 2px;
+    border-radius: 3px;
   }
   .ticks {
     display: flex;
@@ -812,12 +788,12 @@
     display: flex;
     align-items: center;
     gap: 7px;
-    line-height: 1.6;
+    line-height: 1.65;
   }
   .swatch {
     width: 10px;
     height: 10px;
-    border-radius: 2px;
+    border-radius: 3px;
     flex: none;
   }
   .legend .label {
@@ -829,6 +805,7 @@
   }
   /* What the unrecognised files are called, under the "Other" row. */
   .legend .detail {
+    display: block;
     max-width: 220px;
     margin: -2px 0 3px 17px;
     font-size: 10.5px;
@@ -851,10 +828,7 @@
   }
   .side.open {
     display: flex;
-  }
-  header button.toggled {
-    background: #2b3340;
-    border-color: var(--accent);
+    animation: fx-side 0.28s var(--ease-out) backwards;
   }
   .empty {
     position: absolute;
@@ -862,30 +836,69 @@
     display: grid;
     place-content: center;
     justify-items: center;
-    gap: 4px;
+    gap: 6px;
+    padding: 16px;
+    overflow-y: auto;
     text-align: center;
     color: var(--muted);
     pointer-events: none;
   }
+  .empty p {
+    margin: 0;
+    max-width: 440px;
+  }
   .empty h1 {
     margin: 0;
-    font-size: 18px;
+    font-size: 21px;
     font-weight: 600;
+    letter-spacing: -0.01em;
     color: var(--text);
   }
   .places {
     display: flex;
     flex-wrap: wrap;
     justify-content: center;
-    gap: 6px;
-    margin-top: 12px;
+    gap: 8px;
+    margin-top: 16px;
     pointer-events: auto;
+  }
+  .place {
+    padding: 8px 14px;
+    color: var(--text);
+  }
+  .bar {
+    width: 220px;
+    height: 4px;
+    margin-top: 8px;
+    border-radius: 2px;
+    background: var(--panel-2);
+    overflow: hidden;
+  }
+  .bar span {
+    display: block;
+    height: 100%;
+    border-radius: 2px;
+    background: var(--ink);
+    transform-origin: left;
+    transition: scale 0.25s var(--ease-out);
+  }
+  .bar.unknown span {
+    animation: slide 1.4s ease-in-out infinite;
+  }
+  @keyframes slide {
+    from {
+      translate: -30% 0;
+    }
+    to {
+      translate: 100% 0;
+    }
   }
   footer {
     display: flex;
-    gap: 16px;
+    align-items: center;
+    gap: 12px;
+    min-height: 18px;
     padding: 5px 12px;
-    background: var(--panel);
     border-top: 1px solid var(--line);
     color: var(--muted);
     font-size: 12px;
@@ -893,40 +906,21 @@
     overflow: hidden;
     font-variant-numeric: tabular-nums;
   }
-  .perf {
-    margin-left: auto;
-  }
   .engine {
-    padding: 0 7px;
-    border: 1px solid var(--line);
+    padding: 0 8px;
+    border: 1px solid var(--line-strong);
     border-radius: 9px;
     cursor: help;
   }
   .engine.fast {
     color: var(--accent);
-    border-color: color-mix(in srgb, var(--accent) 45%, transparent);
   }
-  .engine.warn {
-    color: var(--danger);
-    border-color: color-mix(in srgb, var(--danger) 45%, transparent);
-  }
+  .engine.warn,
   .error {
     color: var(--danger);
   }
   .confirm {
     width: min(460px, calc(100vw - 48px));
-    padding: 18px 20px 16px;
-    border: 1px solid var(--line);
-    border-radius: 9px;
-    background: var(--panel);
-    color: var(--text);
-  }
-  .confirm::backdrop {
-    background: #000a;
-  }
-  .confirm h2 {
-    margin: 0 0 12px;
-    font-size: 15px;
   }
   .confirm p {
     margin: 0;
@@ -960,12 +954,5 @@
     justify-content: flex-end;
     gap: 8px;
     margin-top: 18px;
-  }
-  .danger {
-    background: #8c2f28;
-    border-color: #a53c33;
-  }
-  .danger:hover:not(:disabled) {
-    background: #9d362e;
   }
 </style>

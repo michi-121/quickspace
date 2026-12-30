@@ -9,10 +9,18 @@
     Recommendation,
     Risk,
   } from '../ipc';
+  import { flip } from 'svelte/animate';
+  import { prefersReducedMotion } from 'svelte/motion';
+  import { fade } from 'svelte/transition';
   import { bytes, count } from '../format';
+  import Icon from '../ui/Icon.svelte';
+  import Picker from '../ui/Picker.svelte';
+  import Segments from '../ui/Segments.svelte';
 
   interface Props {
     settings: AdvisorSettings | null;
+    /** Claude Code on this computer; null while it is being looked for. */
+    claude: ipc.ClaudeStatus | null;
     /** The finished scan is there to analyze. */
     ready: boolean;
     /** The result. The owner keeps it, so it survives closing the panel. */
@@ -33,6 +41,7 @@
   }
   let {
     settings,
+    claude,
     ready,
     analysis = $bindable(null),
     deleted,
@@ -58,6 +67,31 @@
   let consenting = $state(false);
   let agreeing = $state(false);
 
+  let source = $derived(ipc.sourceOf(settings, claude));
+  /** The chosen source can answer. */
+  let able = $derived(source === 'claude' ? ipc.claudeReady(settings, claude) : !!settings?.has_key);
+  let consented = $derived(source === 'claude' ? settings?.claude_consented : settings?.consented);
+  let modelName = $derived(
+    source === 'claude'
+      ? `Claude ${ipc.CLAUDE_MODELS[settings?.claude_model ?? ''] ?? ''}`.trim()
+      : (settings?.model ?? ''),
+  );
+  /** Offered side by side once there is a choice. */
+  const SOURCES = [
+    { id: 'claude', label: 'Claude Code', hint: 'Your Claude subscription, through Claude Code on this computer' },
+    { id: 'open_router', label: 'OpenRouter', hint: 'A model on openrouter.ai, paid per answer with your own key' },
+  ] as const;
+
+  async function choose(next: ipc.Source) {
+    try {
+      await ipc.advisorSave({ source: next });
+      error = '';
+      onsettingschanged();
+    } catch (e) {
+      error = String(e);
+    }
+  }
+
   let freed = $derived(deleted.reduce((sum, d) => sum + d.size, 0));
 
   $effect(() => {
@@ -78,23 +112,23 @@
       // Already open.
     }
     try {
-      preview = await ipc.advisorPreview();
+      preview = await ipc.advisorPreview(source);
     } catch (e) {
       previewError = String(e);
     }
   }
 
   function analyze() {
-    if (!settings?.has_key) return onopensettings();
+    if (!able) return onopensettings();
     // The first time, show exactly what leaves the machine and ask.
-    if (!settings.consented) return openPreview(true);
+    if (!consented) return openPreview(true);
     return start();
   }
 
   async function agree() {
     agreeing = true;
     try {
-      await ipc.advisorSave({ consented: true });
+      await ipc.advisorSave(source === 'claude' ? { claude_consented: true } : { consented: true });
       onsettingschanged();
       sheet?.close();
       await start();
@@ -109,7 +143,7 @@
     busy = true;
     error = '';
     try {
-      const result = await ipc.advisorAnalyze();
+      const result = await ipc.advisorAnalyze(source);
       if (mine === run) analysis = result;
     } catch (e) {
       if (mine === run && e !== 'cancelled') error = String(e);
@@ -271,17 +305,17 @@
 <aside class="advisor" aria-label="AI cleanup advice">
   <header>
     <h2>AI advice</h2>
-    <button class="icon" title="Settings" aria-label="AI advice settings" onclick={onopensettings}>⚙</button>
-    <button class="icon" title="Close" aria-label="Close the AI panel" onclick={onclose}>✕</button>
+    <button class="icon-btn" title="Settings" aria-label="AI advice settings" onclick={onopensettings}><Icon name="settings" /></button>
+    <button class="icon-btn" title="Close" aria-label="Close the AI panel" onclick={onclose}><Icon name="close" /></button>
   </header>
 
   <div class="body">
     {#if busy}
       <div class="center">
         <p class="spinner" aria-hidden="true"></p>
-        <p>Asking {settings?.model}…</p>
+        <p>Asking {modelName}…</p>
         <p class="muted">{elapsed} s · this can take up to a minute</p>
-        <button onclick={cancel}>Cancel</button>
+        <button class="btn" onclick={cancel}>Cancel</button>
       </div>
     {:else}
       {#if error}
@@ -292,6 +326,12 @@
         {@const usage = analysis.usage}
         <section class="summary">
           <p>{analysis.summary}</p>
+          {#if analysis.partial}
+            <p class="partial">
+              The answer was cut off, so this is the part that was finished. A model that thinks less or can write
+              more gives a whole one.
+            </p>
+          {/if}
           {#if analysis.reclaimable_bytes > 0}
             <p class="big">
               Up to <strong>{bytes(analysis.reclaimable_bytes)}</strong> could be freed
@@ -303,23 +343,24 @@
 
         <div class="filters" role="group" aria-label="Sort and filter the recommendations">
           <div class="line">
-            <label>
-              <span class="muted">Sort</span>
-              <select bind:value={sort}>
-                {#each Object.entries(SORTS) as [value, label]}<option {value}>{label}</option>{/each}
-              </select>
-            </label>
+            <Picker
+              label="Sort"
+              options={Object.entries(SORTS).map(([id, label]) => ({ id, label }))}
+              value={sort}
+              onchange={(id) => (sort = id as Sort)}
+            />
             {#if categoryCounts.size > 1}
-              <label>
-                <span class="muted">Kind</span>
-                <select bind:value={category}>
-                  <option value="all">All ({analysis.recommendations.length})</option>
-                  {#each Object.entries(CATEGORY) as [value, label]}
-                    {@const n = categoryCounts.get(value as AdviceCategory)}
-                    {#if n}<option {value}>{label} ({n})</option>{/if}
-                  {/each}
-                </select>
-              </label>
+              <Picker
+                label="Kind"
+                options={[
+                  { id: 'all', label: 'All kinds', detail: String(analysis.recommendations.length) },
+                  ...Object.entries(CATEGORY)
+                    .filter(([id]) => categoryCounts.has(id as AdviceCategory))
+                    .map(([id, label]) => ({ id, label, detail: String(categoryCounts.get(id as AdviceCategory)) })),
+                ]}
+                value={category}
+                onchange={(id) => (category = id as typeof category)}
+              />
             {/if}
           </div>
           {#if riskCounts.size > 1}
@@ -357,7 +398,12 @@
         <ol class="recs">
           {#each shown as rec (rec.node)}
             {@const removed = gone(rec)}
-            <li class="rec" class:removed>
+            <li
+              class="rec"
+              class:removed
+              animate:flip={{ duration: prefersReducedMotion.current ? 0 : 240 }}
+              in:fade={{ duration: prefersReducedMotion.current ? 0 : 160 }}
+            >
               <div class="top">
                 <span class="risk {rec.risk}">{RISK[rec.risk]}</span>
                 <strong class="title">{rec.title}</strong>
@@ -377,12 +423,12 @@
                 <p class="done">Moved to the Recycle Bin.</p>
               {:else}
                 <div class="actions">
-                  <button onclick={() => onshow(rec.kind === ipc.Kind.Dir ? rec.node : rec.parent)}>
+                  <button class="btn small" onclick={() => onshow(rec.kind === ipc.Kind.Dir ? rec.node : rec.parent)}>
                     Show in treemap
                   </button>
-                  <button onclick={() => onreveal(rec.node)}>Reveal in {manager}</button>
+                  <button class="btn small" onclick={() => onreveal(rec.node)}>Reveal in {manager}</button>
                   {#if deletable(rec)}
-                    <button class="danger" onclick={() => ondelete(asItem(rec))}>Move to Recycle Bin…</button>
+                    <button class="btn small danger" onclick={() => ondelete(asItem(rec))}>Move to Recycle Bin…</button>
                   {/if}
                 </div>
               {/if}
@@ -403,6 +449,8 @@
           {analysis.model} · saw {count(analysis.candidates)} items.
           {#if usage && usage.cost !== null}
             This answer cost <strong>{dollars(usage.cost)}</strong> · {tokens(usage)}.
+          {:else if analysis.source === 'claude'}
+            It counts towards your Claude usage{#if usage}&nbsp;· {tokens(usage)}{/if}.
           {:else}
             OpenRouter didn't report what this answer cost.
           {/if}
@@ -411,8 +459,8 @@
       {:else if !error}
         <div class="intro">
           <p>
-            Ask a model on OpenRouter where the space goes and what could be cleaned up: caches, temporary files,
-            build output, old installers and other leftovers.
+            Ask {source === 'claude' ? 'Claude' : 'a model on OpenRouter'} where the space goes and what could be cleaned
+            up: caches, temporary files, build output, old installers and other leftovers.
           </p>
           <p class="muted">
             It sees the names, sizes and ages of the largest items, what kinds of file each folder holds and its
@@ -422,16 +470,23 @@
       {/if}
 
       <div class="run">
-        {#if !settings?.has_key}
-          <button class="primary" onclick={onopensettings}>Add your OpenRouter key…</button>
+        {#if settings?.has_key || claude?.usable}
+          <div class="who">
+            <Segments label="Who gives the advice" options={SOURCES} value={source} onchange={choose} />
+          </div>
+        {/if}
+        {#if !able}
+          <button class="btn primary" onclick={onopensettings}>
+            {source === 'claude' ? 'Set up Claude Code…' : 'Add your OpenRouter key…'}
+          </button>
         {:else}
-          <button class="primary" onclick={analyze} disabled={!ready}>
-            {analysis ? 'Analyze again' : 'Analyze this scan'}
+          <button class="btn primary" onclick={analyze} disabled={!ready}>
+            {analysis ? 'Ask again' : 'Ask for advice'}
           </button>
           <button class="link" onclick={() => openPreview(false)} disabled={!ready}>Preview what's sent</button>
         {/if}
         {#if !ready}<p class="muted">Scan a folder or drive first.</p>{/if}
-        {#if settings?.has_key}<p class="muted">Model: {settings.model}</p>{/if}
+        {#if able}<p class="muted">Model: {modelName}</p>{/if}
       </div>
     {/if}
   </div>
@@ -441,14 +496,23 @@
   {#if consenting}
     <h2>Send a summary of this scan?</h2>
     <p>
-      To advise you, QuickSpace sends the text below to <b>{preview?.model ?? settings?.model}</b> through
-      OpenRouter. It holds folder and file <b>names</b>, sizes and ages, plus what kinds of file each folder holds
+      {#if source === 'claude'}
+        To advise you, QuickSpace gives the text below to Claude Code on this computer, which sends it to
+        <b>Anthropic</b> with your own sign-in. It counts towards your Claude usage.
+      {:else}
+        To advise you, QuickSpace sends the text below to <b>{modelName}</b> through <b>OpenRouter</b>.
+      {/if}
+      It holds folder and file <b>names</b>, sizes and ages, plus what kinds of file each folder holds
       and its biggest entries, never file contents. Your account name and any email addresses are replaced.
     </p>
   {:else}
     <h2>What an analysis sends</h2>
   {/if}
-  <p class="note">Requests are limited to providers that say they neither keep nor train on prompts.</p>
+  <p class="note">
+    {source === 'claude'
+      ? 'Claude gets no tools and none of your files. What Anthropic keeps follows your Claude account’s privacy settings.'
+      : 'Requests are limited to providers that say they neither keep nor train on prompts.'}
+  </p>
   {#if previewError}
     <p class="error">{previewError}</p>
   {:else if !preview}
@@ -458,9 +522,9 @@
     <p class="note">{count(preview.candidates)} items · about {count(preview.approx_tokens)} tokens</p>
   {/if}
   <div class="sheet-actions">
-    <button onclick={() => sheet?.close()} disabled={agreeing}>{consenting ? 'Cancel' : 'Close'}</button>
+    <button class="btn" onclick={() => sheet?.close()} disabled={agreeing}>{consenting ? 'Cancel' : 'Close'}</button>
     {#if consenting}
-      <button class="primary" onclick={agree} disabled={!preview || agreeing}>Send, and don't ask again</button>
+      <button class="btn primary" onclick={agree} disabled={!preview || agreeing}>Send, and don't ask again</button>
     {/if}
   </div>
 </dialog>
@@ -485,6 +549,7 @@
     flex: 1;
     margin: 0;
     font-size: 14px;
+    font-weight: 600;
   }
   h3 {
     margin: 0 0 4px;
@@ -508,47 +573,12 @@
   .error {
     color: var(--danger);
   }
-  button {
-    padding: 4px 10px;
-    border-radius: 5px;
-    border: 1px solid var(--line);
-    background: #262a31;
-    cursor: pointer;
+  .who {
+    flex-basis: 100%;
   }
-  button:hover:not(:disabled) {
-    background: #2f343c;
-  }
-  button:disabled {
-    cursor: default;
-    opacity: 0.5;
-  }
-  .primary {
-    background: #2463c4;
-    border-color: #2f72da;
-  }
-  .primary:hover:not(:disabled) {
-    background: #2b6fd6;
-  }
-  .icon {
-    padding: 1px 7px;
-    border: none;
-    background: none;
-    color: var(--muted);
-    font-size: 14px;
-  }
-  .icon:hover:not(:disabled) {
-    color: var(--text);
-    background: #ffffff10;
-  }
-  .link {
-    border: none;
-    background: none;
-    color: var(--accent);
-    padding-inline: 4px;
-  }
-  .link:hover:not(:disabled) {
-    background: none;
-    text-decoration: underline;
+  .partial {
+    color: var(--caution);
+    font-size: 12px;
   }
   .center {
     display: grid;
@@ -603,27 +633,6 @@
     align-items: center;
     gap: 6px 12px;
   }
-  .line label {
-    display: flex;
-    align-items: center;
-    gap: 5px;
-    min-width: 0;
-  }
-  select {
-    max-width: 190px;
-    padding: 3px 6px;
-    border-radius: 5px;
-    border: 1px solid var(--line);
-    background: #262a31;
-    color: inherit;
-    font: inherit;
-    font-size: 12px;
-    cursor: pointer;
-  }
-  select:focus-visible,
-  .chip:focus-visible {
-    outline: 1px solid var(--accent);
-  }
   .check {
     font-size: 12px;
     cursor: pointer;
@@ -643,11 +652,11 @@
     background: none;
   }
   .risk.chip:hover:not(:disabled) {
-    background: #ffffff10;
+    background: var(--hover);
   }
   .risk.chip.on {
     border-color: currentColor;
-    background: #ffffff14;
+    background: var(--chosen);
   }
   /* Once some are picked, the rest read as hidden. */
   .chips.picking .chip:not(.on) {
@@ -667,9 +676,9 @@
     list-style: none;
   }
   .rec {
-    padding: 9px 10px;
+    padding: 10px 12px;
     border: 1px solid var(--line);
-    border-radius: 7px;
+    border-radius: 10px;
     background: var(--bg);
   }
   .rec.removed {
@@ -698,13 +707,13 @@
     white-space: nowrap;
   }
   .risk.safe {
-    color: #57c785;
+    color: var(--ok);
   }
   .risk.low {
-    color: #a3c95a;
+    color: var(--ok);
   }
   .risk.medium {
-    color: #e0b04a;
+    color: var(--caution);
   }
   .risk.high {
     color: var(--danger);
@@ -728,12 +737,12 @@
     font-size: 12px;
   }
   .confidence.low {
-    color: #e0b04a;
+    color: var(--caution);
   }
   .how {
     padding: 4px 8px;
     border-left: 2px solid var(--accent);
-    background: #ffffff08;
+    background: var(--hover);
     font-size: 12px;
   }
   .done {
@@ -745,16 +754,6 @@
     flex-wrap: wrap;
     gap: 6px;
     margin-top: 6px;
-  }
-  .actions button {
-    font-size: 12px;
-  }
-  .danger {
-    background: #8c2f28;
-    border-color: #a53c33;
-  }
-  .danger:hover:not(:disabled) {
-    background: #9d362e;
   }
   .tips {
     margin-top: 14px;
@@ -784,18 +783,10 @@
   .sheet {
     width: min(680px, calc(100vw - 48px));
     max-height: calc(100vh - 48px);
-    padding: 18px 20px 16px;
-    border: 1px solid var(--line);
-    border-radius: 9px;
-    background: var(--panel);
-    color: var(--text);
-  }
-  .sheet::backdrop {
-    background: #000a;
   }
   .sheet h2 {
-    margin: 0 0 10px;
-    font-size: 15px;
+    margin-bottom: 10px;
+    font-size: 16px;
   }
   .sheet pre {
     max-height: 42vh;

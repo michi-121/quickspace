@@ -1,5 +1,6 @@
 //! The cleanup advisor's side of the desktop app: the OpenRouter key, the
-//! settings, and the commands that run an analysis.
+//! settings, and the commands that run an analysis, with a model on OpenRouter
+//! or with the user's own Claude Code ([`crate::claude`]).
 //!
 //! Everything that touches the key lives here, in Rust. The webview hands the
 //! key over once, when the user types it, and never gets it back: it can ask
@@ -13,7 +14,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use qs_advisor::{Advice, Client, Digest, ModelInfo, Options, Usage};
@@ -21,10 +22,19 @@ use qs_model::Tree;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
-use crate::Session;
+use crate::{Session, claude};
 
 const KEY_SERVICE: &str = "dev.quickspace.desktop";
 const KEY_USER: &str = "openrouter-api-key";
+
+/// Who answers.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    OpenRouter,
+    /// Claude Code on this computer, with the user's own subscription.
+    Claude,
+}
 
 /// What is kept between launches, apart from the key.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
@@ -32,11 +42,30 @@ const KEY_USER: &str = "openrouter-api-key";
 struct Settings {
     /// `None` means the default model.
     model: Option<String>,
-    /// The user has seen what an analysis sends and agreed to it.
+    /// The user has seen what an analysis sends to OpenRouter and agreed to it.
     consented: bool,
+    /// `None` until the user picks one: OpenRouter if a key is saved,
+    /// otherwise Claude Code if it is there.
+    source: Option<Source>,
+    /// The same agreement for Claude: another company gets the text.
+    claude_consented: bool,
+    /// One of [`claude::MODELS`]; `None` means the first.
+    claude_model: Option<String>,
+    /// Whether Claude Code may use the API settings in the environment, which
+    /// can cost money. `None` until the user is asked.
+    claude_env: Option<bool>,
+    /// The version whose changes the user has seen ("What's new").
+    last_seen_version: Option<String>,
 }
 
 impl Settings {
+    fn claude_model(&self) -> &str {
+        self.claude_model
+            .as_deref()
+            .filter(|m| claude::MODELS.contains(m))
+            .unwrap_or(claude::MODELS[0])
+    }
+
     fn model(&self) -> &str {
         self.model.as_deref().unwrap_or(qs_advisor::DEFAULT_MODEL)
     }
@@ -136,6 +165,8 @@ pub struct Advisor {
     /// when it finishes is discarded.
     seq: AtomicU64,
     models: Mutex<Option<Vec<ModelInfo>>>,
+    /// Ends the Claude run under way.
+    stop_claude: Mutex<Arc<AtomicBool>>,
 }
 
 #[derive(Serialize)]
@@ -147,13 +178,29 @@ pub struct SettingsView {
     model: String,
     default_model: &'static str,
     consented: bool,
+    source: Option<Source>,
+    claude_consented: bool,
+    claude_model: String,
+    claude_models: &'static [&'static str],
+    claude_env: Option<bool>,
+    version: &'static str,
+    /// Empty on a first start, which has nothing to compare with.
+    last_seen_version: String,
 }
+
+/// Versions up to 0.3.0 didn't write down which one they were; their settings
+/// file is the only trace of them.
+const BEFORE_CHANGELOG: &str = "0.3.0";
 
 #[tauri::command]
 pub async fn advisor_settings(app: AppHandle) -> Result<SettingsView, String> {
     let path = settings_path(&app)?;
     blocking(move || {
         let settings = load_settings(&path);
+        let last_seen_version = settings.last_seen_version.clone().unwrap_or_else(|| {
+            let known = if path.exists() { BEFORE_CHANGELOG } else { "" };
+            known.to_string()
+        });
         let key = stored_key()?;
         Ok(SettingsView {
             has_key: key.is_some(),
@@ -162,6 +209,13 @@ pub async fn advisor_settings(app: AppHandle) -> Result<SettingsView, String> {
             model: settings.model().to_string(),
             default_model: qs_advisor::DEFAULT_MODEL,
             consented: settings.consented,
+            source: settings.source,
+            claude_consented: settings.claude_consented,
+            claude_model: settings.claude_model().to_string(),
+            claude_models: claude::MODELS,
+            claude_env: settings.claude_env,
+            version: env!("CARGO_PKG_VERSION"),
+            last_seen_version,
         })
     })
     .await
@@ -172,6 +226,11 @@ pub struct SettingsUpdate {
     /// An empty string returns to the default model.
     model: Option<String>,
     consented: Option<bool>,
+    source: Option<Source>,
+    claude_consented: Option<bool>,
+    claude_model: Option<String>,
+    claude_env: Option<bool>,
+    last_seen_version: Option<String>,
 }
 
 #[tauri::command]
@@ -187,9 +246,29 @@ pub async fn advisor_save(app: AppHandle, update: SettingsUpdate) -> Result<(), 
         if let Some(consented) = update.consented {
             settings.consented = consented;
         }
+        if let Some(consented) = update.claude_consented {
+            settings.claude_consented = consented;
+        }
+        if let Some(model) = update.claude_model {
+            if !claude::MODELS.contains(&model.as_str()) {
+                return Err("That model name is not valid.".into());
+            }
+            settings.claude_model = Some(model);
+        }
+        settings.source = update.source.or(settings.source);
+        settings.claude_env = update.claude_env.or(settings.claude_env);
+        settings.last_seen_version = update.last_seen_version.or(settings.last_seen_version);
         save_settings(&path, &settings).map_err(|e| format!("Couldn't save the settings: {e}"))
     })
     .await
+}
+
+/// Whether Claude Code is here, new enough and signed in. Costs no tokens, but
+/// starts it twice, so it takes a second or two.
+#[tauri::command]
+pub async fn advisor_claude_status(app: AppHandle) -> Result<claude::Status, String> {
+    let path = settings_path(&app)?;
+    blocking(move || Ok(claude::status(load_settings(&path).claude_env))).await
 }
 
 /// What OpenRouter said about a key.
@@ -321,6 +400,7 @@ pub struct Preview {
 #[tauri::command]
 pub async fn advisor_preview(
     app: AppHandle,
+    source: Source,
     session: State<'_, Session>,
 ) -> Result<Preview, String> {
     let (tree, _) = scanned_tree(&session)?;
@@ -328,10 +408,14 @@ pub async fn advisor_preview(
     blocking(move || {
         let digest = digest_of(&tree);
         let payload = digest.payload();
+        let settings = load_settings(&path);
         Ok(Preview {
             approx_tokens: payload.len() / 4,
             candidates: digest.candidates.len(),
-            model: load_settings(&path).model().to_string(),
+            model: match source {
+                Source::OpenRouter => settings.model().to_string(),
+                Source::Claude => settings.claude_model().to_string(),
+            },
             payload,
         })
     })
@@ -344,9 +428,12 @@ pub struct Analysis {
     advice: Advice,
     /// The model that answered.
     model: String,
+    source: Source,
     usage: Option<Usage>,
     /// How many items the model was shown.
     candidates: usize,
+    /// The answer was cut off; these are the recommendations it had finished.
+    partial: bool,
 }
 
 /// Runs an analysis of the finished scan. Resolves with "cancelled" if
@@ -354,26 +441,58 @@ pub struct Analysis {
 #[tauri::command]
 pub async fn advisor_analyze(
     app: AppHandle,
-    model: Option<String>,
+    source: Source,
     session: State<'_, Session>,
     advisor: State<'_, Advisor>,
 ) -> Result<Analysis, String> {
     let (tree, generation) = scanned_tree(&session)?;
     let settings = load_settings(&settings_path(&app)?);
-    if !settings.consented {
+    let consented = match source {
+        Source::OpenRouter => settings.consented,
+        Source::Claude => settings.claude_consented,
+    };
+    if !consented {
         return Err("Confirm what will be sent before the first analysis.".into());
     }
     let ticket = advisor.seq.fetch_add(1, Ordering::SeqCst) + 1;
-    let model = model
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| settings.model().to_string());
 
-    let result = blocking(move || {
-        let key = stored_key()?.ok_or("Add your OpenRouter API key in Settings first.")?;
-        let digest = digest_of(&tree);
-        qs_advisor::analyze(&Client::new(&key), &digest, &model).map_err(|e| e.to_string())
-    })
-    .await?;
+    let result = match source {
+        Source::OpenRouter => {
+            let model = settings.model().to_string();
+            // How much the model can write, and whether it can be told to
+            // think less. Without the list the request still works.
+            let info = advisor_models(false, advisor.clone())
+                .await
+                .ok()
+                .and_then(|list| list.into_iter().find(|m| m.id == model));
+            blocking(move || {
+                let key = stored_key()?.ok_or("Add your OpenRouter API key in Settings first.")?;
+                let digest = digest_of(&tree);
+                qs_advisor::analyze(&Client::new(&key), &digest, &model, info.as_ref())
+                    .map_err(|e| e.to_string())
+            })
+            .await?
+        }
+        Source::Claude => {
+            let stop = Arc::new(AtomicBool::new(false));
+            *advisor.stop_claude.lock().unwrap() = stop.clone();
+            let work = app
+                .path()
+                .app_local_data_dir()
+                .map_err(|e| e.to_string())?
+                .join("claude");
+            blocking(move || {
+                ask_claude(
+                    &work,
+                    settings.claude_model(),
+                    settings.claude_env,
+                    &digest_of(&tree),
+                    &stop,
+                )
+            })
+            .await?
+        }
+    };
 
     let still_current = advisor.seq.load(Ordering::SeqCst) == ticket
         && session.0.lock().unwrap().generation == generation;
@@ -383,15 +502,59 @@ pub async fn advisor_analyze(
     Ok(Analysis {
         advice: result.advice,
         model: result.model,
+        source,
         usage: result.usage,
         candidates: result.candidates,
+        partial: result.partial,
     })
 }
 
-/// Stops waiting for the running analysis. The request itself can't be
-/// recalled, so OpenRouter may still bill it; only the answer is dropped.
+/// The same question to Claude Code. Its answer is held to the digest exactly
+/// like one from OpenRouter.
+fn ask_claude(
+    work: &Path,
+    model: &str,
+    use_env: Option<bool>,
+    digest: &Digest,
+    stop: &AtomicBool,
+) -> Result<qs_advisor::Analysis, String> {
+    if digest.candidates.is_empty() {
+        return Err(qs_advisor::Error::NothingToAdvise.to_string());
+    }
+    let question = claude::Question {
+        system: qs_advisor::prompt::system_with_schema(),
+        text: digest.payload(),
+    };
+    let answer = claude::ask(work, model, use_env, &question, stop)?;
+    let advice = qs_advisor::response::parse(&answer.text, digest).map_err(|e| e.to_string())?;
+    let usage =
+        answer
+            .input_tokens
+            .zip(answer.output_tokens)
+            .map(|(prompt_tokens, completion_tokens)| Usage {
+                prompt_tokens,
+                completion_tokens,
+                // It comes out of the subscription, not a price per answer.
+                cost: None,
+            });
+    Ok(qs_advisor::Analysis {
+        advice,
+        model: answer.model.unwrap_or_else(|| model.to_string()),
+        usage,
+        candidates: digest.candidates.len(),
+        partial: false,
+    })
+}
+
+/// Stops the running analysis. Claude Code is ended. A request to OpenRouter
+/// can't be recalled and may still be billed; only its answer is dropped.
 #[tauri::command]
 pub fn advisor_cancel(advisor: State<'_, Advisor>) {
+    advisor
+        .stop_claude
+        .lock()
+        .unwrap()
+        .store(true, Ordering::SeqCst);
     advisor.seq.fetch_add(1, Ordering::SeqCst);
 }
 
@@ -409,6 +572,9 @@ mod tests {
         let s = Settings {
             model: Some("a/b".into()),
             consented: true,
+            source: Some(Source::Claude),
+            claude_env: Some(false),
+            ..Settings::default()
         };
         save_settings(&path, &s).unwrap();
         assert_eq!(load_settings(&path), s);
@@ -435,7 +601,10 @@ mod tests {
             r#"{"consented":true,"allow_data_collection":true,"future":1}"#,
         )
         .unwrap();
-        assert!(load_settings(&path).consented);
+        let old = load_settings(&path);
+        assert!(old.consented);
+        // Agreeing to OpenRouter was not agreeing to Claude.
+        assert!(!old.claude_consented && old.source.is_none());
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -492,6 +661,8 @@ mod tests {
                 reclaimable_bytes: 10,
             },
             model: "m".into(),
+            source: Source::OpenRouter,
+            partial: false,
             usage: Some(Usage {
                 prompt_tokens: 1,
                 completion_tokens: 2,
@@ -508,6 +679,8 @@ mod tests {
             "model",
             "usage",
             "candidates",
+            "source",
+            "partial",
         ] {
             assert!(v.get(key).is_some(), "missing {key}");
         }
@@ -534,11 +707,40 @@ mod tests {
             assert!(rec.get(key).is_some(), "missing recommendation.{key}");
         }
         // Enums are the snake_case words the frontend's unions spell.
+        assert_eq!(v["source"], "open_router");
+        assert_eq!(serde_json::to_value(Source::Claude).unwrap(), "claude");
         assert_eq!(rec["category"], "build_or_dependencies");
         assert_eq!(rec["action"], "move_or_archive");
         assert_eq!(rec["risk"], "low");
         assert_eq!(rec["confidence"], "medium");
         assert_eq!(v["usage"]["cost"], 0.5);
+    }
+
+    /// The real one, with an invented folder: uses a little of the
+    /// subscription. `cargo test -p quickspace -- --ignored real_claude --nocapture`.
+    #[test]
+    #[ignore = "needs Claude Code, signed in"]
+    fn real_claude_gives_advice() {
+        let root = temp("claude-scan");
+        for (name, mib) in [("app/node_modules/big/lib.js", 60), ("Temp/old.log", 40)] {
+            let file = root.join(name);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, vec![b'x'; mib << 20]).unwrap();
+        }
+        let scan = qs_scan::scan(&root, &qs_scan::ScanOptions::default(), |_, _, _| {}).unwrap();
+        let digest = Digest::build(&scan.tree, &Options::default());
+        let work = temp("claude-work");
+        let out = ask_claude(
+            &work,
+            "sonnet",
+            Some(false),
+            &digest,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        println!("{} {:?} {:#?}", out.model, out.usage, out.advice);
+        assert!(!out.advice.recommendations.is_empty() && !work.exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// Talks to the real credential store, so it isn't part of a normal run:

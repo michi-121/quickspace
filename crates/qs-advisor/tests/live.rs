@@ -22,6 +22,17 @@ fn the_default_model_is_offered_with_structured_outputs() {
             )
         });
     assert!(default.context >= 200_000, "context is {}", default.context);
+    // Without these an answer is cut off while the model is still thinking.
+    assert!(
+        default.max_output >= 32_000,
+        "{} tokens",
+        default.max_output
+    );
+    assert!(
+        default.efforts.iter().any(|e| e == "low"),
+        "{:?}",
+        default.efforts
+    );
     assert!(
         default.prompt_per_m > 0.0 && default.prompt_per_m < 5.0,
         "price is {}",

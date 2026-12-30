@@ -309,6 +309,45 @@ export const deleteToTrash = (node: number) => invoke<Deleted>('delete_to_trash'
 // The cleanup advisor. The API key stays in Rust: the webview can save one and
 // see the last four characters of what is saved, never read it back.
 
+/** Who gives the advice: a model on OpenRouter, or Claude Code on this computer. */
+export type Source = 'open_router' | 'claude';
+
+/** Claude Code on this computer (`claude::Status`). */
+export interface ClaudeStatus {
+  path: string | null;
+  version: string | null;
+  /** Found, is Claude Code, and new enough. */
+  usable: boolean;
+  /** Null when it could not be asked. */
+  signed_in: boolean | null;
+  /** "claude.ai" for a subscription, "api_key" and others. */
+  auth_method: string | null;
+  plan: string | null;
+  /** Names of API settings in the environment, which could cost money. */
+  env_names: string[];
+  problem: string | null;
+}
+export const NO_CLAUDE: ClaudeStatus = {
+  path: null,
+  version: null,
+  usable: false,
+  signed_in: null,
+  auth_method: null,
+  plan: null,
+  env_names: [],
+  problem: null,
+};
+
+/** Claude Code can answer: it is there, signed in, and it is settled whether it may use API settings it finds. */
+export const claudeReady = (settings: AdvisorSettings | null, claude: ClaudeStatus | null): boolean =>
+  !!claude?.usable && claude.signed_in !== false && (claude.env_names.length === 0 || settings?.claude_env != null);
+
+/** Who answers: the user's choice, otherwise OpenRouter if there is a key, otherwise Claude Code if it is there. */
+export const sourceOf = (settings: AdvisorSettings | null, claude: ClaudeStatus | null): Source =>
+  settings?.source ?? (!settings?.has_key && claude?.usable ? 'claude' : 'open_router');
+
+export const CLAUDE_MODELS: Record<string, string> = { sonnet: 'Sonnet', opus: 'Opus' };
+
 export interface AdvisorSettings {
   has_key: boolean;
   /** "…" and the last four characters of the saved key. */
@@ -318,8 +357,18 @@ export interface AdvisorSettings {
   /** The model in use: the chosen one, or the default. */
   model: string;
   default_model: string;
-  /** The user has seen what an analysis sends and agreed. */
+  /** The user has seen what an analysis sends to OpenRouter and agreed. */
   consented: boolean;
+  /** The user's choice; null until they make one (see `sourceOf`). */
+  source: Source | null;
+  claude_consented: boolean;
+  claude_model: string;
+  claude_models: string[];
+  /** Whether Claude Code may use API settings in the environment; null until asked. */
+  claude_env: boolean | null;
+  version: string;
+  /** Empty on a first start. */
+  last_seen_version: string;
 }
 
 export interface KeyCheck {
@@ -392,13 +441,24 @@ export interface Analysis {
   /** Size of the recommended safe or low-risk deletions, nested ones counted once. */
   reclaimable_bytes: number;
   model: string;
+  source: Source;
   usage: { prompt_tokens: number; completion_tokens: number; cost: number | null } | null;
   /** How many items the model was shown. */
   candidates: number;
+  /** The answer was cut off; these are the recommendations it had finished. */
+  partial: boolean;
 }
 
 export const advisorSettings = () => invoke<AdvisorSettings>('advisor_settings');
-export const advisorSave = (update: { model?: string; consented?: boolean }) =>
+export const advisorClaudeStatus = () => invoke<ClaudeStatus>('advisor_claude_status');
+export const advisorSave = (
+  update: Partial<
+    Pick<
+      AdvisorSettings,
+      'model' | 'consented' | 'source' | 'claude_consented' | 'claude_model' | 'claude_env' | 'last_seen_version'
+    >
+  >,
+) =>
   invoke<void>('advisor_save', { update });
 /** Checks the key with OpenRouter and saves it. Rejects if OpenRouter refuses the key. */
 export const advisorSetKey = (key: string) => invoke<KeyCheck>('advisor_set_key', { key });
@@ -406,9 +466,9 @@ export const advisorCheckKey = () => invoke<KeyCheck>('advisor_check_key');
 export const advisorClearKey = () => invoke<void>('advisor_clear_key');
 export const advisorModels = (refresh = false) => invoke<ModelInfo[]>('advisor_models', { refresh });
 /** What an analysis would send, without sending it. */
-export const advisorPreview = () => invoke<Preview>('advisor_preview');
+export const advisorPreview = (source: Source) => invoke<Preview>('advisor_preview', { source });
 /** Rejects with "cancelled" if cancelled or if a new scan replaced the tree meanwhile. */
-export const advisorAnalyze = () => invoke<Analysis>('advisor_analyze', { model: null });
+export const advisorAnalyze = (source: Source) => invoke<Analysis>('advisor_analyze', { source });
 export const advisorCancel = () => invoke<void>('advisor_cancel');
 
 export const cancelScan = () => invoke<void>('cancel_scan');

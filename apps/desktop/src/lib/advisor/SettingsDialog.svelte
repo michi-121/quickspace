@@ -1,13 +1,50 @@
 <script lang="ts">
   import * as ipc from '../ipc';
   import { count } from '../format';
+  import Picker from '../ui/Picker.svelte';
+  import Segments from '../ui/Segments.svelte';
 
   interface Props {
     settings: ipc.AdvisorSettings | null;
+    claude: ipc.ClaudeStatus | null;
     /** The saved settings changed; the owner reloads them. */
     onchange: () => void;
+    /** Look for Claude Code again. */
+    onlook: () => Promise<void>;
   }
-  let { settings, onchange }: Props = $props();
+  let { settings, claude, onchange, onlook }: Props = $props();
+
+  let source = $derived(ipc.sourceOf(settings, claude));
+  let looking = $state(false);
+  let saveError = $state('');
+
+  async function save(update: Parameters<typeof ipc.advisorSave>[0]) {
+    saveError = '';
+    try {
+      await ipc.advisorSave(update);
+      onchange();
+    } catch (e) {
+      saveError = String(e);
+    }
+  }
+
+  async function look() {
+    looking = true;
+    await onlook();
+    looking = false;
+  }
+
+  /** The API settings decide which sign-in Claude Code reports, so it is asked again. */
+  async function chooseEnv(use: boolean) {
+    await save({ claude_env: use });
+    look();
+  }
+
+  function account(c: ipc.ClaudeStatus): string {
+    if (c.signed_in === null) return 'sign-in not known';
+    if (c.auth_method === 'claude.ai') return c.plan ? `subscription (${c.plan})` : 'subscription';
+    return c.auth_method === 'api_key' ? 'API key' : 'signed in';
+  }
 
   let dialog = $state.raw<HTMLDialogElement | null>(null);
   let keyText = $state('');
@@ -98,7 +135,8 @@
     busy = false;
   }
 
-  async function saveModel() {
+  async function saveModel(id: string) {
+    modelText = id;
     try {
       await ipc.advisorSave({ model: modelText });
       modelStatus = 'Saved.';
@@ -108,10 +146,6 @@
     }
   }
 
-  function useDefault() {
-    modelText = settings?.default_model ?? '';
-    saveModel();
-  }
 
 </script>
 
@@ -119,6 +153,70 @@
   <h2>AI advice settings</h2>
 
   <section>
+    <h3>Who gives the advice</h3>
+    <Segments
+      label="Who gives the advice"
+      options={[
+        { id: 'claude', label: 'Claude Code' },
+        { id: 'open_router', label: 'OpenRouter' },
+      ] as const}
+      value={source}
+      onchange={(id) => save({ source: id })}
+    />
+    <p class="note">Your Claude subscription through Claude Code on this computer, or your own OpenRouter key.</p>
+    {#if saveError}<p class="bad" role="alert">{saveError}</p>{/if}
+  </section>
+
+  {#if source === 'claude'}
+    <section class="fx-appear">
+      <h3>Claude Code</h3>
+      {#if claude === null || looking}
+        <p class="note">Looking for Claude Code…</p>
+      {:else}
+        {#if !claude.usable}
+          <p class="bad">{claude.problem ?? 'Claude Code was not found on this computer.'}</p>
+          {#if !claude.path}
+            <p class="note">Install it from claude.com/claude-code, then sign in once in a terminal with “claude”.</p>
+          {/if}
+        {:else if claude.signed_in === false}
+          <p class="bad">Claude Code is not signed in. Open a terminal, run “claude” and type “/login”.</p>
+        {:else}
+          <p class="saved">Version {claude.version} · {account(claude)}</p>
+        {/if}
+        {#if claude.env_names.length}
+          <p class="note">
+            This computer has API settings for Claude ({claude.env_names.join(', ')}). Using them can cost money for
+            each answer; without them, Claude Code uses its other sign-in.
+          </p>
+          <div class="row">
+            <Segments
+              label="API settings on this computer"
+              options={[
+                { id: 'no', label: 'Don’t use them' },
+                { id: 'yes', label: 'Use them' },
+              ] as const}
+              value={settings?.claude_env == null ? null : settings.claude_env ? 'yes' : 'no'}
+              onchange={(id) => chooseEnv(id === 'yes')}
+            />
+          </div>
+        {/if}
+        {#if !ipc.claudeReady(settings, claude)}
+          <div class="row"><button type="button" class="btn small" onclick={look}>Check again</button></div>
+        {/if}
+      {/if}
+    </section>
+    <section class="fx-appear">
+      <h3>Model</h3>
+      <Segments
+        label="Claude model"
+        options={(settings?.claude_models ?? []).map((id) => ({ id, label: ipc.CLAUDE_MODELS[id] ?? id }))}
+        value={settings?.claude_model ?? null}
+        onchange={(id) => save({ claude_model: id })}
+      />
+      <p class="note">Sonnet is quick and enough for most scans. Opus uses more of your Claude usage.</p>
+    </section>
+  {:else}
+  <section class="fx-appear">
     <h3>OpenRouter API key</h3>
     {#if settings?.has_key}
       <p class="saved">
@@ -138,6 +236,7 @@
       }}
     >
       <input
+        class="field"
         type="password"
         bind:value={keyText}
         placeholder={settings?.has_key ? 'Paste a new key to replace it' : 'sk-or-v1-…'}
@@ -145,14 +244,14 @@
         spellcheck="false"
         aria-label="OpenRouter API key"
       />
-      <button type="submit" class="primary" disabled={!keyText.trim() || busy}>
+      <button type="submit" class="btn primary" disabled={!keyText.trim() || busy}>
         {busy ? 'Checking…' : settings?.has_key ? 'Replace key' : 'Save key'}
       </button>
     </form>
     {#if settings?.has_key}
       <div class="row">
-        <button type="button" onclick={testKey} disabled={busy}>Test key</button>
-        <button type="button" onclick={removeKey} disabled={busy}>Remove key</button>
+        <button type="button" class="btn small" onclick={testKey} disabled={busy}>Test key</button>
+        <button type="button" class="btn small" onclick={removeKey} disabled={busy}>Remove key</button>
       </div>
     {/if}
     {#if keyStatus}
@@ -164,27 +263,26 @@
     </p>
   </section>
 
-  <section>
+  <section class="fx-appear">
     <h3>Model</h3>
     <div class="row grow">
-      <input
-        list="advisor-models"
-        bind:value={modelText}
-        onchange={saveModel}
-        placeholder={settings?.default_model}
-        spellcheck="false"
-        aria-label="Model"
-      />
-      <button type="button" onclick={useDefault} disabled={modelText.trim() === settings?.default_model}>
+      <div class="model">
+        <Picker
+          label="Model"
+          search
+          options={models.map((m) => ({ id: m.id, label: m.name, detail: `$${m.completion_per_m.toFixed(2)}` }))}
+          value={modelText}
+          onchange={saveModel}
+          placeholder={settings?.default_model}
+        />
+      </div>
+      <button type="button" class="btn" onclick={() => saveModel(settings?.default_model ?? '')} disabled={modelText.trim() === settings?.default_model}>
         Use default
       </button>
     </div>
-    <datalist id="advisor-models">
-      {#each models as m (m.id)}<option value={m.id}>{m.name}</option>{/each}
-    </datalist>
     {#if chosen}
       <p class="note">
-        {chosen.name} · {count(Math.round(chosen.context / 1000))}K context · ${chosen.prompt_per_m.toFixed(2)} in /
+        {chosen.id} · {count(Math.round(chosen.context / 1000))}K context · ${chosen.prompt_per_m.toFixed(2)} in /
         ${chosen.completion_per_m.toFixed(2)} out per million tokens
       </p>
     {:else if models.length && modelText.trim()}
@@ -196,15 +294,20 @@
     {#if modelStatus}<p class="ok" role="status">{modelStatus}</p>{/if}
     <p class="note">
       The default is a fast, inexpensive model with a very large context window. Any model that supports
-      structured outputs works.
+      structured outputs works. QuickSpace asks it to think briefly, so that its room goes into the answer.
     </p>
   </section>
+  {/if}
 
   <section>
     <h3>Privacy</h3>
     <p class="note">
-      OpenRouter only uses providers that say they neither keep nor train on prompts. A few models are only
-      offered by providers that do, and those can't be used here.
+      {#if source === 'claude'}
+        Claude Code sends the text to Anthropic with your own sign-in. It gets no tools and none of your files.
+      {:else}
+        OpenRouter only uses providers that say they neither keep nor train on prompts. A few models are only
+        offered by providers that do, and those can't be used here.
+      {/if}
     </p>
     <p class="note">
       An analysis sends folder and file names, sizes and ages, never file contents. Your account name and email
@@ -213,7 +316,8 @@
   </section>
 
   <div class="actions">
-    <button type="button" onclick={() => dialog?.close()}>Done</button>
+    <span class="note">QuickSpace {settings?.version ?? ''}</span>
+    <button type="button" class="btn primary" onclick={() => dialog?.close()}>Done</button>
   </div>
 </dialog>
 
@@ -221,28 +325,14 @@
   .settings {
     width: min(540px, calc(100vw - 48px));
     max-height: calc(100vh - 48px);
-    padding: 18px 20px 16px;
-    border: 1px solid var(--line);
-    border-radius: 9px;
-    background: var(--panel);
-    color: var(--text);
-  }
-  .settings::backdrop {
-    background: #000a;
-  }
-  h2 {
-    margin: 0 0 6px;
-    font-size: 15px;
   }
   h3 {
-    margin: 0 0 6px;
-    font-size: 12px;
-    letter-spacing: 0.04em;
-    text-transform: uppercase;
-    color: var(--muted);
+    margin: 0 0 8px;
+    font-size: 13px;
+    font-weight: 600;
   }
   section {
-    padding: 12px 0;
+    padding: 14px 0;
     border-top: 1px solid var(--line);
   }
   p {
@@ -256,7 +346,7 @@
     margin: 0 0 8px;
   }
   .ok {
-    color: var(--accent);
+    color: var(--ok);
   }
   .bad {
     color: var(--danger);
@@ -270,45 +360,21 @@
   .row.grow {
     margin-top: 0;
   }
-  input[type='password'],
-  input[list] {
+  .model,
+  form .field {
     flex: 1;
     min-width: 0;
-    padding: 5px 8px;
-    border-radius: 5px;
-    border: 1px solid var(--line);
-    background: var(--bg);
-  }
-  input:focus {
-    outline: 1px solid var(--accent);
-  }
-  button {
-    padding: 5px 12px;
-    border-radius: 5px;
-    border: 1px solid var(--line);
-    background: #262a31;
-    cursor: pointer;
-    white-space: nowrap;
-  }
-  button:hover:not(:disabled) {
-    background: #2f343c;
-  }
-  button:disabled {
-    cursor: default;
-    opacity: 0.5;
-  }
-  .primary {
-    background: #2463c4;
-    border-color: #2f72da;
-  }
-  .primary:hover:not(:disabled) {
-    background: #2b6fd6;
   }
   .actions {
     display: flex;
-    justify-content: flex-end;
-    margin-top: 6px;
-    padding-top: 12px;
+    align-items: center;
+    justify-content: space-between;
+    /* In sight however long the settings are. */
+    position: sticky;
+    bottom: -18px;
+    margin-bottom: -18px;
+    padding: 14px 0 18px;
+    background: var(--panel);
     border-top: 1px solid var(--line);
   }
 </style>

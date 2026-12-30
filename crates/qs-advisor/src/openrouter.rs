@@ -104,6 +104,10 @@ pub struct ModelInfo {
     pub id: String,
     pub name: String,
     pub context: u64,
+    /// The most it can write in one answer, thinking included; 0 if unknown.
+    pub max_output: u64,
+    /// How hard it can be told to think ("low", "high" …); empty if it can't be told.
+    pub efforts: Vec<String>,
     /// US dollars per million tokens.
     pub prompt_per_m: f64,
     pub completion_per_m: f64,
@@ -117,9 +121,30 @@ pub struct Usage {
     pub cost: Option<f64>,
 }
 
+impl Usage {
+    /// What two attempts took together.
+    pub fn sum(a: Option<Usage>, b: Option<Usage>) -> Option<Usage> {
+        let (Some(a), Some(b)) = (a.clone(), b.clone()) else {
+            return a.or(b);
+        };
+        Some(Usage {
+            prompt_tokens: a.prompt_tokens + b.prompt_tokens,
+            completion_tokens: a.completion_tokens + b.completion_tokens,
+            cost: match (a.cost, b.cost) {
+                (Some(a), Some(b)) => Some(a + b),
+                // Half a sum would read as the whole price.
+                _ => None,
+            },
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Reply {
     pub content: String,
+    /// The model hit its output limit, so `content` stops in the middle, or
+    /// is empty when it was still thinking.
+    pub cut: bool,
     /// The model that answered, which can differ from the one asked for.
     pub model: Option<String>,
     pub usage: Option<Usage>,
@@ -262,6 +287,18 @@ fn parse_key_info(body: &str) -> Result<KeyInfo, Error> {
     })
 }
 
+/// What a model lists it can be told: a list, or null for "any of them".
+fn efforts(reasoning: &Value) -> Vec<String> {
+    match reasoning.get("supported_efforts") {
+        Some(Value::Array(list)) => list
+            .iter()
+            .filter_map(|e| e.as_str().map(str::to_string))
+            .collect(),
+        Some(Value::Null) => ["high", "medium", "low"].map(str::to_string).into(),
+        _ => Vec::new(),
+    }
+}
+
 fn parse_models(body: &str) -> Result<Vec<ModelInfo>, Error> {
     let v: Value = serde_json::from_str(body).map_err(|e| Error::Malformed(e.to_string()))?;
     let list = v["data"]
@@ -287,6 +324,10 @@ fn parse_models(body: &str) -> Result<Vec<ModelInfo>, Error> {
                 id: id.to_string(),
                 name: m["name"].as_str().unwrap_or(id).to_string(),
                 context: m["context_length"].as_u64().unwrap_or(0),
+                max_output: m["top_provider"]["max_completion_tokens"]
+                    .as_u64()
+                    .unwrap_or(0),
+                efforts: efforts(&m["reasoning"]),
                 prompt_per_m: number(&m["pricing"]["prompt"]).unwrap_or(0.0) * 1e6,
                 completion_per_m: number(&m["pricing"]["completion"]).unwrap_or(0.0) * 1e6,
             })
@@ -325,13 +366,8 @@ fn parse_reply(body: &str) -> Result<Reply, Error> {
         )));
     }
     let content = choice["message"]["content"].as_str().unwrap_or("");
-    if choice["finish_reason"] == "length" {
-        return Err(Error::Incomplete(
-            "The model ran out of room before finishing its answer. Try again, or pick a model with a larger output limit."
-                .into(),
-        ));
-    }
-    if content.trim().is_empty() {
+    let cut = choice["finish_reason"] == "length";
+    if content.trim().is_empty() && !cut {
         return Err(Error::Incomplete(
             "The model returned an empty answer.".into(),
         ));
@@ -345,6 +381,7 @@ fn parse_reply(body: &str) -> Result<Reply, Error> {
     });
     Ok(Reply {
         content: content.to_string(),
+        cut,
         model: v["model"].as_str().map(str::to_string),
         usage,
     })
@@ -391,8 +428,19 @@ mod tests {
         let models = parse_models(body).unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, "a/one");
+        assert_eq!((models[0].max_output, models[0].efforts.len()), (0, 0));
         assert!((models[0].prompt_per_m - 1.0).abs() < 1e-9);
         assert!((models[0].completion_per_m - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reads_how_much_a_model_can_write_and_think() {
+        let body = r#"{"data":[{"id":"a/one","supported_parameters":["structured_outputs","reasoning"],
+          "top_provider":{"max_completion_tokens":65536},
+          "reasoning":{"mandatory":true,"supported_efforts":["high","low"],"default_effort":"high"}}]}"#;
+        let models = parse_models(body).unwrap();
+        assert_eq!(models[0].max_output, 65_536);
+        assert_eq!(models[0].efforts, ["high", "low"]);
     }
 
     #[test]
@@ -419,9 +467,13 @@ mod tests {
     #[test]
     fn reports_truncation_refusal_and_empty_answers() {
         let cut = r#"{"choices":[{"message":{"content":"{\"summ"},"finish_reason":"length"}]}"#;
-        assert!(
-            matches!(parse_reply(cut), Err(Error::Incomplete(m)) if m.contains("ran out of room"))
-        );
+        let cut = parse_reply(cut).unwrap();
+        assert!(cut.cut && cut.content == "{\"summ");
+        // Still thinking when it was cut off: no answer at all, but its cost counts.
+        let thinking = r#"{"choices":[{"message":{"content":null},"finish_reason":"length"}],
+                           "usage":{"prompt_tokens":5,"completion_tokens":9}}"#;
+        let thinking = parse_reply(thinking).unwrap();
+        assert!(thinking.cut && thinking.usage.unwrap().completion_tokens == 9);
         let refused =
             r#"{"choices":[{"message":{"content":null,"refusal":"no"},"finish_reason":"stop"}]}"#;
         assert!(

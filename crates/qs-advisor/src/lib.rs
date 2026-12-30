@@ -45,21 +45,59 @@ pub struct Analysis {
     pub usage: Option<Usage>,
     /// How many candidates the model was shown.
     pub candidates: usize,
+    /// The model ran out of room twice: these are the recommendations it had
+    /// finished.
+    pub partial: bool,
 }
 
 /// Asks `model` what could go. OpenRouter is only allowed to route to
 /// providers that don't keep or train on prompts (see [`prompt::request`]).
-pub fn analyze(client: &Client, digest: &Digest, model: &str) -> Result<Analysis, Error> {
+///
+/// `info` is what OpenRouter lists about the model, when known: how much it
+/// can write and whether it can be told to think less. An answer that is cut
+/// off is asked for once more with more room; what is whole of the second one
+/// is used if that is cut off too.
+pub fn analyze(
+    client: &Client,
+    digest: &Digest,
+    model: &str,
+    info: Option<&ModelInfo>,
+) -> Result<Analysis, Error> {
     if digest.candidates.is_empty() {
         return Err(Error::NothingToAdvise);
     }
-    let request = prompt::request(model, &digest.payload());
-    let reply = client.chat(&request)?;
-    let advice = response::parse(&reply.content, digest)?;
+    let payload = digest.payload();
+    let output = prompt::Output::first(info);
+    let mut reply = client.chat(&prompt::request(model, &payload, &output))?;
+    if let Some(more) = output.more(info).filter(|_| reply.cut) {
+        let first = reply.usage.take();
+        // The first answer is paid for: if the second attempt fails, what is
+        // whole of it is still worth showing.
+        match client.chat(&prompt::request(model, &payload, &more)) {
+            Ok(second) => reply = second,
+            Err(e) if response::complete_part(&reply.content).is_none() => return Err(e),
+            Err(_) => {}
+        }
+        reply.usage = Usage::sum(first, reply.usage);
+    }
+    let partial = reply.cut;
+    let content = if partial {
+        response::complete_part(&reply.content).ok_or_else(|| {
+            Error::Incomplete(
+                "The model used up its room before it answered. Pick another model in Settings: one that thinks \
+                 less, or can write more."
+                    .into(),
+            )
+        })?
+    } else {
+        reply.content
+    };
+    let advice = response::parse(&content, digest)?;
     Ok(Analysis {
         advice,
         model: reply.model.unwrap_or_else(|| model.to_string()),
         usage: reply.usage,
         candidates: digest.candidates.len(),
+        partial,
     })
 }

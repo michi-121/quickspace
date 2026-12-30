@@ -58,6 +58,7 @@ in vec2 v_size;
 in vec4 v_color;
 uniform highp float u_dpr;  // shared with the vertex shader, so same precision
 uniform float u_shift;  // stripe drift in CSS px, wrapped to one period
+uniform float u_stripe; // brightness of the stripes on a folder being scanned
 out vec4 out_color;
 
 // v_color.a * 255: 0 file (cushion), 2 folder (flat), 4 merged small items
@@ -74,13 +75,13 @@ void main() {
     rgb *= 0.28 + 0.82 * light;
   } else if (scanning) {
     float d = (gl_FragCoord.x - gl_FragCoord.y) / u_dpr + u_shift;
-    rgb *= mod(d, ${STRIPE_PERIOD}.0) < ${STRIPE_PERIOD / 2}.0 ? 1.3 : 1.0;
+    rgb *= mod(d, ${STRIPE_PERIOD}.0) < ${STRIPE_PERIOD / 2}.0 ? u_stripe : 1.0;
   } else if (kind > 1.5) {
     rgb *= mod(floor((gl_FragCoord.x + gl_FragCoord.y) / 4.0), 2.0) < 1.0 ? 0.92 : 1.0;
   }
   // 1px dark edge on the left and top; the neighbour's edge draws the other side.
   if (v_size.x > 3.0 && v_size.y > 3.0 && (v_local.x < 1.0 || v_local.y < 1.0)) {
-    rgb *= 0.45;
+    rgb *= 0.55;
   }
   out_color = vec4(rgb, 1.0);
 }`;
@@ -90,9 +91,11 @@ export class Renderer {
   private rects: WebGLBuffer;
   private colors: WebGLBuffer;
   private program: WebGLProgram;
-  private uniforms: Record<'scale' | 'pan' | 'device' | 'dpr' | 'shift', WebGLUniformLocation | null>;
+  private uniforms: Record<'scale' | 'pan' | 'device' | 'dpr' | 'shift' | 'stripe', WebGLUniformLocation | null>;
   private frame: Frame | null = null;
   private mode: ColorMode = 'branch';
+  private dark = true;
+  private background = [0, 0, 0];
   /** Branch hues per folder, for the current scan. */
   private palettes = new Map<number, Palette>();
 
@@ -107,6 +110,7 @@ export class Renderer {
       device: gl.getUniformLocation(this.program, 'u_device'),
       dpr: gl.getUniformLocation(this.program, 'u_dpr'),
       shift: gl.getUniformLocation(this.program, 'u_shift'),
+      stripe: gl.getUniformLocation(this.program, 'u_stripe'),
     };
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
@@ -129,6 +133,15 @@ export class Renderer {
     gl.vertexAttribDivisor(2, 1);
   }
 
+  /** The page's background, 0 to 255 each, and whether it is a dark one. Uploads the colours again on the next `setFrame`. */
+  setTheme(dark: boolean, background: [number, number, number]) {
+    this.background = background.map((c) => c / 255);
+    if (dark === this.dark) return;
+    this.dark = dark;
+    this.recolour = true;
+  }
+  private recolour = false;
+
   /**
    * Uploads the tiles to draw; null draws nothing. Rects go up only when the
    * frame itself changed, so switching colour mode costs one colour upload.
@@ -136,8 +149,8 @@ export class Renderer {
   setFrame(frame: Frame | null, mode: ColorMode = this.mode) {
     const gl = this.gl;
     const sameFrame = frame === this.frame;
-    if (sameFrame && mode === this.mode) return;
-    [this.frame, this.mode] = [frame, mode];
+    if (sameFrame && mode === this.mode && !this.recolour) return;
+    [this.frame, this.mode, this.recolour] = [frame, mode, false];
     if (!frame) {
       this.palettes.clear();
       return;
@@ -149,7 +162,7 @@ export class Renderer {
     let palette = this.palettes.get(frame.header.folder);
     if (!palette) this.palettes.set(frame.header.folder, (palette = new Palette()));
     gl.bindBuffer(gl.ARRAY_BUFFER, this.colors);
-    gl.bufferData(gl.ARRAY_BUFFER, tileColors(frame, palette, mode), gl.DYNAMIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, tileColors(frame, palette, mode, this.dark), gl.DYNAMIC_DRAW);
   }
 
   /**
@@ -162,7 +175,8 @@ export class Renderer {
   draw(dpr: number, map: Viewport, time = 0) {
     const gl = this.gl;
     gl.viewport(0, 0, this.canvas.width, this.canvas.height);
-    gl.clearColor(0.086, 0.094, 0.11, 1);
+    const [r, g, b] = this.background;
+    gl.clearColor(r, g, b, 1);
     gl.clear(gl.COLOR_BUFFER_BIT);
     const f = this.frame;
     if (!f || f.count === 0) return;
@@ -171,6 +185,7 @@ export class Renderer {
     gl.uniform2f(this.uniforms.pan, map.x, map.y);
     gl.uniform2f(this.uniforms.device, this.canvas.width, this.canvas.height);
     gl.uniform1f(this.uniforms.dpr, dpr);
+    gl.uniform1f(this.uniforms.stripe, this.dark ? 1.3 : 0.92);
     gl.uniform1f(this.uniforms.shift, ((time / 1000) * STRIPE_SPEED) % STRIPE_PERIOD);
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, f.count);
   }
@@ -321,17 +336,17 @@ export interface Category {
  * says which type each tile is, and this table only says how it looks.
  */
 export const CATEGORIES: Category[] = [
-  { id: 'video', label: 'Video', hint: '', h: 278, s: 0.5 },
-  { id: 'image', label: 'Images', hint: '', h: 322, s: 0.52 },
-  { id: 'audio', label: 'Audio', hint: '', h: 192, s: 0.55 },
-  { id: 'archive', label: 'Archives', hint: '', h: 42, s: 0.62 },
-  { id: 'disk', label: 'Disk & VM images', hint: '', h: 20, s: 0.6 },
-  { id: 'document', label: 'Documents', hint: '', h: 214, s: 0.55 },
-  { id: 'code', label: 'Code & text', hint: '', h: 128, s: 0.46 },
-  { id: 'data', label: 'Data & databases', hint: '', h: 180, s: 0.5 },
-  { id: 'binary', label: 'Programs & libraries', hint: '', h: 2, s: 0.5 },
-  { id: 'font', label: 'Fonts', hint: '', h: 96, s: 0.4 },
-  { id: 'temp', label: 'Logs, cache & temp', hint: '', h: 28, s: 0.3 },
+  { id: 'video', label: 'Video', hint: '', h: 278, s: 0.31 },
+  { id: 'image', label: 'Images', hint: '', h: 322, s: 0.31 },
+  { id: 'audio', label: 'Audio', hint: '', h: 192, s: 0.34 },
+  { id: 'archive', label: 'Archives', hint: '', h: 42, s: 0.38 },
+  { id: 'disk', label: 'Disk & VM images', hint: '', h: 20, s: 0.37 },
+  { id: 'document', label: 'Documents', hint: '', h: 214, s: 0.34 },
+  { id: 'code', label: 'Code & text', hint: '', h: 128, s: 0.28 },
+  { id: 'data', label: 'Data & databases', hint: '', h: 180, s: 0.31 },
+  { id: 'binary', label: 'Programs & libraries', hint: '', h: 2, s: 0.31 },
+  { id: 'font', label: 'Fonts', hint: '', h: 96, s: 0.25 },
+  { id: 'temp', label: 'Logs, cache & temp', hint: '', h: 28, s: 0.19 },
   {
     id: 'other',
     label: 'Other',
@@ -344,7 +359,7 @@ export const CATEGORIES: Category[] = [
     label: 'Mixed folders',
     hint: 'Folders and merged small items where no one kind of file makes up half of the space.',
     h: 215,
-    s: 0.16,
+    s: 0.10,
   },
 ];
 
@@ -442,10 +457,12 @@ export function categoryTotals(f: Frame): TypeRow[] {
  * recognisable at any depth; `size` and `type` colour every tile on its own
  * (`type` from the frame's types: a folder shown closed, or a tile of merged
  * small items, takes the type it mostly holds).
- * Files are bright cushions, folders darker flat frames, merged small items a
- * muted stripe, whatever the mode.
+ * Files are cushions, folders flat frames close to the page's background,
+ * merged small items a muted stripe, whatever the mode.
  */
-export function tileColors(f: Frame, palette = new Palette(), mode: ColorMode = 'branch'): Uint8Array {
+export function tileColors(f: Frame, palette = new Palette(), mode: ColorMode = 'branch', dark = true): Uint8Array {
+  /** A folder's frame around its contents, `depth` levels down. */
+  const around = (depth: number, top: number) => (dark ? Math.max(0.15, top - 0.03 * depth) : 0.82 - 0.03 * Math.min(depth, 6));
   const out = new Uint8Array(4 * f.count);
   const hue = new Float32Array(f.count);
   const cats = frameCategories(f);
@@ -465,7 +482,7 @@ export function tileColors(f: Frame, palette = new Palette(), mode: ColorMode = 
         const c = cats[f.types[i]] ?? UNSORTED;
         hsl(c.h, c.s * 0.6, 0.44, out, o);
       } else {
-        hsl(mode === 'branch' ? hue[i] : 0, mode === 'branch' ? 0.18 : 0, 0.5, out, o);
+        hsl(mode === 'branch' ? hue[i] : 0, mode === 'branch' ? 0.14 : 0, 0.5, out, o);
       }
     } else if (kind === Kind.Dir) {
       style = 2;
@@ -478,14 +495,15 @@ export function tileColors(f: Frame, palette = new Palette(), mode: ColorMode = 
         const c = cats[f.types[i]] ?? UNSORTED;
         if (f.childCount[i] > 0) {
           // A frame around its contents: dark, with a tint of what is inside.
-          hsl(c.h, isKind(c) ? c.s * 0.4 : 0, Math.max(0.16, 0.3 - 0.025 * depth), out, o);
+          hsl(c.h, isKind(c) ? c.s * 0.4 : 0, around(depth, 0.28), out, o);
         } else {
           // Shown closed, so this one block stands for everything in it.
           hsl(c.h, c.s * 0.85, 0.42, out, o);
         }
       } else {
-        const s = f.flags(i) & FLAG_READ_ERROR ? 0.05 : 0.28;
-        hsl(hue[i], s, Math.max(0.2, 0.36 - 0.03 * depth), out, o);
+        const s = f.flags(i) & FLAG_READ_ERROR ? 0.03 : 0.18;
+        // Shown closed, it is a block of its own rather than a frame.
+        hsl(hue[i], s, f.childCount[i] > 0 ? around(depth, 0.3) : 0.36, out, o);
       }
     } else if (mode === 'size') {
       style = 0;
@@ -494,10 +512,10 @@ export function tileColors(f: Frame, palette = new Palette(), mode: ColorMode = 
     } else if (mode === 'type') {
       style = 0;
       const c = kind === Kind.File ? (cats[f.types[i]] ?? UNSORTED) : OTHER_CATEGORY;
-      hsl(c.h, c.s, 0.58, out, o);
+      hsl(c.h, c.s, 0.54, out, o);
     } else if (kind === Kind.File) {
       style = 0;
-      hsl(hue[i], 0.62, Math.min(0.66, 0.54 + 0.03 * depth), out, o);
+      hsl(hue[i], 0.28, Math.min(0.62, 0.52 + 0.025 * depth), out, o);
     } else {
       style = 0;
       hsl(hue[i], 0, 0.55, out, o);
@@ -508,9 +526,14 @@ export function tileColors(f: Frame, palette = new Palette(), mode: ColorMode = 
   return out;
 }
 
+/** Whether the text on a folder's tile has to be light: on every one that isn't a pale frame. */
+export function lightOnFolder(f: Frame, i: number, mode: ColorMode, dark: boolean): boolean {
+  return dark || mode === 'size' || f.childCount[i] === 0;
+}
+
 /** A category's swatch colour, for the legend. */
 export function categoryCss(c: Category): string {
-  return `hsl(${c.h} ${Math.round(c.s * 100)}% 58%)`;
+  return `hsl(${c.h} ${Math.round(c.s * 100)}% 54%)`;
 }
 
 /** The size ramp as a CSS gradient, for the legend. */

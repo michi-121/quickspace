@@ -5,8 +5,50 @@ on:
     tags:
       - 'v*'
 
+permissions:
+  contents: read
+
+# The release is a draft: look at it, then publish it by hand. Its notes are the
+# version's CHANGELOG.md section, and a tag without one is refused. Actions are
+# pinned to commits.
+
 jobs:
+  check:
+    runs-on: ubuntu-22.04
+    outputs:
+      notes: ${{ steps.notes.outputs.notes }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Tag, versions and changelog must agree
+        id: notes
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          PKG=$(node -p "require('./apps/desktop/package.json').version")
+          CONF=$(node -p "require('./apps/desktop/src-tauri/tauri.conf.json').version")
+          CARGO=$(grep -m1 '^version' apps/desktop/src-tauri/Cargo.toml | cut -d'"' -f2)
+          if [ "$TAG" != "v$PKG" ] || [ "$PKG" != "$CONF" ] || [ "$PKG" != "$CARGO" ]; then
+            echo "tag $TAG, package.json $PKG, tauri.conf.json $CONF, Cargo.toml $CARGO must agree"; exit 1
+          fi
+          python3 .github/changelog_notes.py "$PKG" > notes.md
+          { echo 'notes<<END_OF_NOTES'; cat notes.md; echo 'END_OF_NOTES'; } >> "$GITHUB_OUTPUT"
+      - name: Install Linux Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libdbus-1-dev
+      - name: Page checks
+        working-directory: apps/desktop
+        run: npm ci && npm run check && npm test && npm run build
+      - name: Rust tests
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --workspace --locked
+
   publish-tauri:
+    needs: check
     permissions:
       contents: write
     strategy:
@@ -25,17 +67,19 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
       - name: Install Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
-          node-version: 20
+          node-version: 22
 
       - name: Install Rust stable
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.platform == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          if [ "$RUNNER_OS" = "macOS" ]; then rustup target add aarch64-apple-darwin x86_64-apple-darwin; fi
 
       - name: Install Linux Dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -48,7 +92,7 @@ jobs:
         run: npm ci
 
       - name: Build Tauri App
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
@@ -56,6 +100,6 @@ jobs:
           args: ${{ matrix.args }}
           tagName: ${{ github.ref_name }}
           releaseName: "QuickSpace ${{ github.ref_name }}"
-          releaseBody: "See the assets to download this version and install."
+          releaseBody: ${{ needs.check.outputs.notes }}
           releaseDraft: true
           prerelease: false

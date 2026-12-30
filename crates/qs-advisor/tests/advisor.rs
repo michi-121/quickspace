@@ -667,40 +667,48 @@ fn deleting_every_copy_of_a_file_keeps_the_last_one() {
 /// A one-shot HTTP server on loopback: answers the next request with `status`
 /// and `body`, and hands back the request it saw.
 fn mock(status: u16, body: String) -> (String, mpsc::Receiver<(String, Value)>) {
+    mock_each(vec![(status, body)])
+}
+
+/// The same for several requests, answered in turn.
+fn mock_each(replies: Vec<(u16, String)>) -> (String, mpsc::Receiver<(String, Value)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/api/v1", listener.local_addr().unwrap());
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let (head_end, len) = loop {
-            let n = stream.read(&mut chunk).unwrap();
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
-                let len = head
-                    .lines()
-                    .find_map(|l| {
-                        l.strip_prefix("content-length:")
-                            .map(|v| v.trim().parse::<usize>().unwrap())
-                    })
-                    .unwrap_or(0);
-                break (pos + 4, len);
+        for (status, body) in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let (head_end, len) = loop {
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                    let len = head
+                        .lines()
+                        .find_map(|l| {
+                            l.strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    break (pos + 4, len);
+                }
+            };
+            while buf.len() < head_end + len {
+                let n = stream.read(&mut chunk).unwrap();
+                buf.extend_from_slice(&chunk[..n]);
             }
-        };
-        while buf.len() < head_end + len {
-            let n = stream.read(&mut chunk).unwrap();
-            buf.extend_from_slice(&chunk[..n]);
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            let sent =
+                serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
+            let reply = format!(
+                "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+            let _ = tx.send((head, sent));
         }
-        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-        let sent = serde_json::from_slice(&buf[head_end..head_end + len]).unwrap_or(Value::Null);
-        let reply = format!(
-            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        stream.write_all(reply.as_bytes()).unwrap();
-        let _ = tx.send((head, sent));
     });
     (base, rx)
 }
@@ -720,7 +728,8 @@ fn analyze_round_trip_against_a_mock() {
     let (base, seen) = mock(200, completion(&advice_json(&d)));
     let client = Client::with_base(&base, "sk-or-v1-secret").unwrap();
 
-    let out = analyze(&client, &d, "google/gemini-3.6-flash").unwrap();
+    let out = analyze(&client, &d, "google/gemini-3.6-flash", None).unwrap();
+    assert!(!out.partial);
     assert_eq!(out.advice.recommendations.len(), 4);
     assert_eq!(out.candidates, d.candidates.len());
     let usage = out.usage.unwrap();
@@ -743,6 +752,56 @@ fn analyze_round_trip_against_a_mock() {
     assert_eq!(sent["messages"][1]["content"], d.payload());
     let user_text = sent["messages"][1]["content"].as_str().unwrap();
     assert!(!user_text.contains(r"\me\") && !user_text.contains("/me/"));
+}
+
+/// An answer that hit the output limit after `content`.
+fn cut_off(content: &str) -> String {
+    json!({
+        "choices": [{ "message": { "content": content }, "finish_reason": "length" }],
+        "usage": { "prompt_tokens": 1000, "completion_tokens": 32000, "cost": 0.24 }
+    })
+    .to_string()
+}
+
+#[test]
+fn an_answer_that_is_cut_off_gets_more_room_once() {
+    let d = Digest::build(&sample(), &options());
+    // Cut off while still thinking, then answered.
+    let (base, seen) = mock_each(vec![
+        (200, cut_off("")),
+        (200, completion(&advice_json(&d))),
+    ]);
+    let client = Client::with_base(&base, "k").unwrap();
+    let out = analyze(&client, &d, "m/x", None).unwrap();
+    assert!(!out.partial);
+    let usage = out.usage.unwrap();
+    assert_eq!(usage.completion_tokens, 32400);
+    assert!((usage.cost.unwrap() - 0.2421).abs() < 1e-9, "both are paid");
+    let first = seen.recv().unwrap().1["max_tokens"].as_u64().unwrap();
+    assert!(seen.recv().unwrap().1["max_tokens"].as_u64().unwrap() > first);
+}
+
+#[test]
+fn what_is_whole_of_a_cut_off_answer_is_used() {
+    let d = Digest::build(&sample(), &options());
+    let whole = advice_json(&d).to_string();
+    let cut = &whole[..whole.rfind("\"candidate\"").unwrap()];
+    let expected = whole.matches("\"candidate\"").count() - 1;
+
+    // Twice cut off, or the second attempt failing: the finished part counts.
+    for second in [(200, cut_off(cut)), (402, "{}".to_string())] {
+        let (base, _seen) = mock_each(vec![(200, cut_off(cut)), second]);
+        let client = Client::with_base(&base, "k").unwrap();
+        let out = analyze(&client, &d, "m/x", None).unwrap();
+        assert!(out.partial);
+        assert!(!out.advice.recommendations.is_empty());
+        assert!(out.advice.recommendations.len() <= expected);
+    }
+
+    let (base, _seen) = mock_each(vec![(200, cut_off("")), (200, cut_off(""))]);
+    let client = Client::with_base(&base, "k").unwrap();
+    let err = analyze(&client, &d, "m/x", None).unwrap_err();
+    assert!(matches!(&err, Error::Incomplete(m) if m.contains("Settings")));
 }
 
 #[test]
@@ -772,7 +831,7 @@ fn api_failures_become_readable_errors_that_never_contain_the_key() {
     for (status, body, check) in cases {
         let (base, _seen) = mock(status, body.to_string());
         let client = Client::with_base(&base, "sk-or-v1-secret").unwrap();
-        let err = analyze(&client, &d, "some/model").unwrap_err();
+        let err = analyze(&client, &d, "some/model", None).unwrap_err();
         assert!(check(&err), "{status}: {err:?}");
         assert!(!err.to_string().contains("sk-or-v1-secret"));
     }
@@ -786,7 +845,7 @@ fn nothing_is_sent_when_there_is_nothing_to_advise_on() {
     // Port 9 is closed: reaching it would be a network error, not this one.
     let client = Client::with_base("http://127.0.0.1:9/api", "k").unwrap();
     assert!(matches!(
-        analyze(&client, &d, "m"),
+        analyze(&client, &d, "m", None),
         Err(Error::NothingToAdvise)
     ));
 }

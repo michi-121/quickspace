@@ -1,0 +1,30 @@
+# QuickSpace
+
+Disk space analyser for Windows, macOS and Linux: a fast scan (the NTFS MFT when run as administrator, a parallel walker otherwise), a treemap, and cleanup advice from an AI model. Rust workspace plus a Tauri 2 + Svelte 5 app in `apps/desktop`. Same look and habits as `C:\dev\dash`, `lingo`, `flashcards` and `prep`. What each crate does: `README.md`; why it is built this way: `docs/architecture.md`.
+
+## Commands
+- `cargo test --workspace` (needs `apps/desktop/dist/`; `npm run build` makes it). On Windows with LNK errors run it from a Visual Studio developer prompt.
+- In `apps/desktop`: `npm ci`, `npm run check` (svelte-check), `npm test` (Vitest), `npm run tauri dev -- -- C:\some\folder`.
+- Live checks: `cargo test -p qs-advisor --test live -- --ignored` (network, no key); `cargo test -p quickspace -- --ignored real_claude --nocapture` (uses a little of the Claude subscription).
+- Icon: drawn in `apps/desktop/app-icon.svg`: `npx tauri icon app-icon.svg`, then delete everything in `src-tauri/icons/` except the five files `tauri.conf.json` lists.
+
+## Testing without touching real data
+Run test builds under another identifier: `npx tauri build --debug --no-bundle --config '{"identifier":"com.test.quickspace"}'`. The OpenRouter key's entry in the credential store is the same for both, so never save or remove a key in a test build. Never drive the GUI while Michele may be using the PC.
+
+## Advice
+- Two sources (`Source` in `advisor.rs`): OpenRouter (`crates/qs-advisor`) and the user's own Claude Code (`src-tauri/src/claude.rs`). Both answers go through `response::parse`, which holds them to the scan: a model names items by number, never by path.
+- Each source has its own consent; agreeing to one is not agreeing to the other. OpenRouter requests always say `data_collection: "deny"`; nothing lifts that.
+- `claude.rs`: the process part is the same as in Flashcards and Prep, plus `stop` to cancel. No tools, an empty folder, no user text in arguments. API settings in the environment are used only after the user chose so.
+- "Ran out of room": a reasoning model's thinking counts against `max_tokens`. `prompt::Output` asks for low effort when the model lists it, keeps to the model's own limit, and gives one retry more room; `response::complete_part` saves what is whole of a cut-off answer. Never go back to a fixed limit.
+
+## Conventions
+- The window is built in Rust (`build_window`) behind a navigation guard and shown once its page has loaded.
+- Commands that act on a file take a node id, never a path from the page.
+- No single-instance guard on purpose: starting QuickSpace again as administrator, for a fast scan, has to work while one is open.
+- Look: every colour is a token in `src/app.css`, light and dark by system; only the treemap's tiles have their own (`renderer.ts`). Flat surfaces, IBM Plex Sans, ink as the main accent. Shared parts in `src/lib/ui/`: `Segments` (gliding highlight), `Picker` (instead of native lists), `Icon`. Dialogs animate in CSS, so what they show must stay until they are gone (`named` in `App.svelte`).
+- Title bar: `titlebar.rs`, the same file as in the other four apps; the page sends the colour.
+- Do not change the identifier `dev.quickspace.desktop`.
+- No update check: the repo is private, so the app could not read its releases.
+
+## Releasing
+Add the version's section to `CHANGELOG.md` (one line per change a user would notice; it is also the "What's new" card), set the version in `apps/desktop/package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, commit with `Cargo.lock`, tag `vX.Y.Z`, push. The workflow tests, builds and leaves a draft release to publish by hand.

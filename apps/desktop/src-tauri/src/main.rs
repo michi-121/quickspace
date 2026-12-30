@@ -20,6 +20,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod advisor;
+mod claude;
+mod titlebar;
 mod trash;
 
 use std::io;
@@ -32,7 +34,8 @@ use qs_scan::{Engine, Method, ScanOptions, ScanStats};
 use qs_view::{TypeIndex, View};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody, Request, Response};
-use tauri::{State, WebviewWindow};
+use tauri::webview::{NewWindowResponse, PageLoadEvent};
+use tauri::{AppHandle, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Default)]
@@ -616,9 +619,50 @@ fn places() -> Vec<String> {
     out
 }
 
+/// WebView2 options: wry's defaults, and no component downloads (ad filter,
+/// speech recognition, some 40 MB): the window shows only the app's own page.
+/// Unused off Windows.
+const BROWSER_ARGS: &str =
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --disable-component-update";
+
+/// The app's own pages only. In dev that is the Vite server; in a build it is
+/// Tauri's asset protocol (tauri://localhost, or http(s)://tauri.localhost on
+/// Windows).
+fn is_app_url(url: &Url) -> bool {
+    match (url.scheme(), url.host_str()) {
+        ("tauri", _) => true,
+        ("http" | "https", Some("tauri.localhost")) => true,
+        ("http", Some("localhost")) => cfg!(debug_assertions) && url.port() == Some(1420),
+        _ => false,
+    }
+}
+
+/// The window is built here rather than declared in tauri.conf.json so that it
+/// gets a navigation guard: it can only ever show the app's own page, and
+/// nothing opens a second one. It appears once its page has loaded, which by
+/// then has coloured the title bar.
+fn build_window(app: &AppHandle) -> tauri::Result<()> {
+    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+        .title("QuickSpace")
+        .inner_size(1280.0, 820.0)
+        .min_inner_size(640.0, 420.0)
+        .visible(false)
+        .additional_browser_args(BROWSER_ARGS)
+        .on_navigation(is_app_url)
+        .on_new_window(|_, _| NewWindowResponse::Deny)
+        .on_page_load(|window, page| {
+            if page.event() == PageLoadEvent::Finished {
+                let _ = window.show();
+            }
+        })
+        .build()?;
+    Ok(())
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(|app| Ok(build_window(app.handle())?))
         .manage(Session::default())
         .manage(advisor::Advisor::default())
         .invoke_handler(tauri::generate_handler![
@@ -633,18 +677,40 @@ fn main() {
             pick_folder,
             startup_path,
             places,
+            titlebar::tint_title_bar,
             advisor::advisor_settings,
             advisor::advisor_save,
             advisor::advisor_set_key,
             advisor::advisor_check_key,
             advisor::advisor_clear_key,
             advisor::advisor_models,
+            advisor::advisor_claude_status,
             advisor::advisor_preview,
             advisor::advisor_analyze,
             advisor::advisor_cancel
         ])
         .run(tauri::generate_context!())
         .expect("error while running QuickSpace");
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn the_window_only_shows_the_apps_own_page() {
+        let ok = |url: &str| is_app_url(&url.parse().unwrap());
+        assert!(ok("tauri://localhost/index.html") && ok("http://tauri.localhost/"));
+        for other in [
+            "https://example.com/",
+            "https://tauri.localhost.example.com/",
+            "http://localhost:8080/",
+            "file:///C:/Windows/win.ini",
+            "data:text/html,hi",
+        ] {
+            assert!(!ok(other), "{other}");
+        }
+    }
 }
 
 #[cfg(all(test, windows))]

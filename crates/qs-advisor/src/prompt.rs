@@ -3,9 +3,56 @@
 
 use serde_json::{Value, json};
 
-/// Room for the answer, and for a reasoning model's thinking, which counts
-/// against the same limit. Also the most a single run can spend on output.
-const MAX_TOKENS: u32 = 16_000;
+use crate::openrouter::ModelInfo;
+
+/// Room for the answer (20 recommendations are about 5,000 tokens) and for a
+/// reasoning model's thinking, which counts against the same limit. Also the
+/// most the first attempt can spend on output.
+const ROOM: u64 = 32_000;
+/// Room for the second attempt, after the first one was cut off.
+const MORE_ROOM: u64 = 64_000;
+
+/// How much a model may write, and how hard it should think.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Output {
+    pub max_tokens: u64,
+    /// Sent only to a model that lists it: another one could refuse it.
+    pub effort: Option<&'static str>,
+}
+
+impl Output {
+    /// For the first attempt. The least thinking the model offers from "low"
+    /// up: the digest is already sorted and labelled, and left to its default
+    /// a model can spend the whole limit before it writes a word.
+    pub fn first(info: Option<&ModelInfo>) -> Output {
+        let effort = info.and_then(|i| {
+            ["low", "medium"]
+                .into_iter()
+                .find(|&e| i.efforts.iter().any(|x| x == e))
+        });
+        Output {
+            max_tokens: within(ROOM, info),
+            effort,
+        }
+    }
+
+    /// The same with more room, if the model has any to give.
+    pub fn more(&self, info: Option<&ModelInfo>) -> Option<Output> {
+        let max_tokens = within(MORE_ROOM, info);
+        (max_tokens > self.max_tokens).then(|| Output {
+            max_tokens,
+            ..self.clone()
+        })
+    }
+}
+
+/// `wanted`, or the most the model can write if that is less.
+fn within(wanted: u64, info: Option<&ModelInfo>) -> u64 {
+    match info.map_or(0, |i| i.max_output) {
+        0 => wanted,
+        most => wanted.min(most),
+    }
+}
 
 pub const SYSTEM: &str = "\
 You are the cleanup advisor inside QuickSpace, a disk usage analyzer. The user scanned a drive or folder \
@@ -139,16 +186,27 @@ pub fn schema() -> Value {
     })
 }
 
+/// The system text for a model that has no structured-output mode: the same
+/// instructions, with the schema written out.
+pub fn system_with_schema() -> String {
+    format!(
+        "{SYSTEM}\n\nAnswer with one JSON object and nothing else: no introduction, no code fence. It must match \
+         this JSON Schema, with the properties in the same order:\n{}",
+        schema()
+    )
+}
+
 /// The chat completion request.
 ///
 /// `require_parameters` keeps OpenRouter from routing to a provider that
 /// would quietly ignore the schema. `data_collection: "deny"` restricts
 /// routing to providers that don't keep or train on prompts, since the prompt
-/// holds file paths; nothing lifts it. No other parameters are sent: each one
-/// would have to be supported by the model's provider too, and reasoning
-/// models reject some of the usual ones (temperature).
-pub fn request(model: &str, payload: &str) -> Value {
-    json!({
+/// holds file paths; nothing lifts it. Of the other parameters only the
+/// reasoning effort is sent, and only to models that list it: each one has to
+/// be supported by the model's provider too, and reasoning models reject some
+/// of the usual ones (temperature).
+pub fn request(model: &str, payload: &str, output: &Output) -> Value {
+    let mut request = json!({
         "model": model,
         "messages": [
             { "role": "system", "content": SYSTEM },
@@ -158,12 +216,16 @@ pub fn request(model: &str, payload: &str) -> Value {
             "type": "json_schema",
             "json_schema": { "name": "disk_cleanup_advice", "strict": true, "schema": schema() }
         },
-        "max_tokens": MAX_TOKENS,
+        "max_tokens": output.max_tokens,
         "provider": {
             "require_parameters": true,
             "data_collection": "deny",
         },
-    })
+    });
+    if let Some(effort) = output.effort {
+        request["reasoning"] = json!({ "effort": effort });
+    }
+    request
 }
 
 #[cfg(test)]
@@ -172,9 +234,50 @@ mod tests {
 
     #[test]
     fn request_always_denies_data_collection() {
-        let sent = request("m/x", "{}");
+        let sent = request("m/x", "{}", &Output::first(None));
         assert_eq!(sent["provider"]["data_collection"], "deny");
         assert_eq!(sent["provider"]["require_parameters"], true);
+    }
+
+    fn info(max_output: u64, efforts: &[&str]) -> ModelInfo {
+        ModelInfo {
+            id: "m/x".into(),
+            name: "X".into(),
+            context: 1_000_000,
+            max_output,
+            efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            prompt_per_m: 1.0,
+            completion_per_m: 1.0,
+        }
+    }
+
+    #[test]
+    fn a_thinking_model_is_asked_to_think_less_and_gets_room() {
+        // Gemini Flash as OpenRouter lists it: it always thinks, "medium" unless told.
+        let flash = info(65_536, &["high", "medium", "low", "minimal"]);
+        let first = Output::first(Some(&flash));
+        let sent = request("m/x", "{}", &first);
+        assert_eq!(sent["reasoning"]["effort"], "low");
+        assert_eq!(sent["max_tokens"], 32_000);
+        assert_eq!(first.more(Some(&flash)).unwrap().max_tokens, 64_000);
+    }
+
+    #[test]
+    fn a_model_only_gets_what_it_lists() {
+        // No thinking to steer: the parameter is left out, or no provider would qualify.
+        let plain = info(8_192, &[]);
+        let first = Output::first(Some(&plain));
+        assert!(request("m/x", "{}", &first).get("reasoning").is_none());
+        assert_eq!(first.max_tokens, 8_192);
+        assert_eq!(first.more(Some(&plain)), None);
+        assert_eq!(Output::first(Some(&info(0, &["high"]))).effort, None);
+        assert_eq!(Output::first(None).effort, None);
+    }
+
+    #[test]
+    fn the_schema_can_be_part_of_the_instructions() {
+        let text = system_with_schema();
+        assert!(text.starts_with(SYSTEM) && text.contains("\"additionalProperties\":false"));
     }
 
     #[test]

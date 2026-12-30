@@ -193,6 +193,39 @@ fn tidy(text: &str, max: usize) -> String {
     cut
 }
 
+/// What can be used of an answer that stopped in the middle: everything up to
+/// the last recommendation that is whole. None if not even one is.
+pub fn complete_part(content: &str) -> Option<String> {
+    let text = &content[content.find('{')?..];
+    let (mut in_string, mut escaped) = (false, false);
+    let mut open = Vec::new();
+    let mut end = None;
+    for (i, b) in text.bytes().enumerate() {
+        if in_string {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => open.push(b),
+            b'}' | b']' => {
+                open.pop();
+                // The end of one object in a list of the answer.
+                if b == b'}' && open == *b"{[" {
+                    end = Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    end.map(|end| format!("{}]}}", &text[..end]))
+}
+
 pub fn parse(content: &str, digest: &Digest) -> Result<Advice, Error> {
     let json = extract_json(content)
         .ok_or_else(|| Error::Malformed("the model's answer contained no JSON".into()))?;
@@ -350,6 +383,29 @@ mod tests {
         );
         assert_eq!(extract_json("no braces"), None);
         assert_eq!(extract_json("} backwards {"), None);
+    }
+
+    #[test]
+    fn a_cut_off_answer_keeps_its_whole_recommendations() {
+        let whole = r#"{"summary":"a \"quoted\" {brace","recommendations":[{"candidate":1,"title":"x]"},{"candidate":2}"#;
+        for cut in [
+            "",
+            ",",
+            r#",{"candidate":3,"title":"ha"#,
+            r#"],"tips":["one","tw"#,
+        ] {
+            let kept = complete_part(&format!("```json\n{whole}{cut}")).unwrap();
+            let raw: Raw = serde_json::from_str(&kept).unwrap();
+            assert_eq!(raw.recommendations.len(), 2, "{kept}");
+        }
+        for nothing in [
+            "",
+            "thinking",
+            r#"{"summary":"a"#,
+            r#"{"recommendations":[{"candidate":1"#,
+        ] {
+            assert_eq!(complete_part(nothing), None);
+        }
     }
 
     #[test]

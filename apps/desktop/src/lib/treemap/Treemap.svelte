@@ -2,7 +2,9 @@
   import { onMount, tick } from 'svelte';
   import { FLAG_READ_ERROR, FLAG_SCANNING, type Frame, type Item, Kind, NO_PARENT } from '../ipc';
   import { bytes, count } from '../format';
-  import { type ColorMode, MAX_ZOOM, Renderer, STRIPE_SPEED, type Viewport, describeType } from './renderer';
+  import { FONT, isDark, onThemeChange, rgb, token } from '../theme';
+  import Icon from '../ui/Icon.svelte';
+  import { type ColorMode, MAX_ZOOM, Renderer, STRIPE_SPEED, type Viewport, describeType, lightOnFolder } from './renderer';
   import {
     type Camera,
     type FocusRequest,
@@ -234,7 +236,7 @@
     const out = document.createElement('canvas');
     [out.width, out.height] = [canvas.width, canvas.height + strip];
     const g = out.getContext('2d')!;
-    g.fillStyle = '#16181c';
+    g.fillStyle = token('--bg');
     g.fillRect(0, 0, out.width, out.height);
     // The GL buffer is kept (preserveDrawingBuffer), but redraw so that a
     // frame that arrived without a repaint can't be missed.
@@ -244,14 +246,14 @@
 
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.textBaseline = 'middle';
-    g.fillStyle = '#8d95a1';
-    g.font = '11px "Segoe UI", system-ui, sans-serif';
+    g.fillStyle = token('--muted');
+    g.font = `11px ${FONT}`;
     const right = g.measureText(detail).width;
     g.fillText(detail, width - right - 12, CAPTION / 2);
-    g.fillStyle = '#eef0f3';
-    g.font = '600 13px "Segoe UI", system-ui, sans-serif';
+    g.fillStyle = token('--text');
+    g.font = `600 13px ${FONT}`;
     fillFitted(g, title, 12, CAPTION / 2, width - right - 36);
-    g.fillStyle = '#2b2f37';
+    g.fillStyle = token('--line');
     g.fillRect(0, CAPTION - 1, width, 1);
 
     return new Promise((resolve, reject) =>
@@ -308,6 +310,14 @@
     } catch (e) {
       failure = String(e);
     }
+    const theme = () => {
+      renderer?.setTheme(isDark(), rgb(token('--bg')));
+      paint(frame);
+    };
+    theme();
+    const unwatch = onThemeChange(theme);
+    // Until the page's font is there, the labels are drawn in another one.
+    document.fonts.load('11px "IBM Plex Sans"').then(() => paint(frame), () => {});
     const observer = new ResizeObserver(() => {
       const r = host.getBoundingClientRect();
       [width, height, dpr] = [r.width, r.height, window.devicePixelRatio || 1];
@@ -324,6 +334,7 @@
     host.addEventListener('wheel', wheel, { passive: false });
     return () => {
       observer.disconnect();
+      unwatch();
       host.removeEventListener('wheel', wheel);
       clearTimeout(timer);
     };
@@ -391,22 +402,24 @@
     if (!f) return;
     const { sx, sy } = scaleOf(f);
     const r = f.rects;
-    g.font = '11px "Segoe UI", system-ui, sans-serif';
+    g.font = `11px ${FONT}`;
     g.textBaseline = 'middle';
+    const dark = isDark();
+    const onFolder = (i: number) => (lightOnFolder(f, i, mode, dark) ? '#f1efece6' : '#1f1d1be6');
     for (let i = 0; i < f.count; i++) {
       const [x, y, w, h] = [r[4 * i] * sx - panX, r[4 * i + 1] * sy - panY, r[4 * i + 2] * sx, r[4 * i + 3] * sy];
       if (w < 40 || h < 14) continue;
       if (x > width || y > height || x + w < 0 || y + h < 0) continue; // off screen when zoomed in
       const kind = f.kind(i);
       if (kind === Kind.Dir && f.hasHeader(i)) {
-        g.fillStyle = '#eef0f3e6';
+        g.fillStyle = onFolder(i);
         fillFitted(g, `${f.name(i)}  ${bytes(f.size[i])}`, x + 5, y + 8 * sy, w - 9);
       } else if (kind === Kind.Dir && f.childCount[i] > 0) {
         continue; // contents shown, no strip to write in
       } else {
         const text = kind === Kind.Rest ? `${count(f.items[i])} small items` : f.name(i);
         const two = h >= 32;
-        g.fillStyle = kind === Kind.Dir ? '#eef0f3e6' : '#0b0d12d9';
+        g.fillStyle = kind === Kind.Dir ? onFolder(i) : '#12100fd9';
         fillFitted(g, text, x + 5, y + (two ? 11 : h / 2), w - 9);
         if (two) fillFitted(g, bytes(f.size[i]), x + 5, y + 25, w - 9);
       }
@@ -605,8 +618,8 @@
   <canvas bind:this={labels}></canvas>
 
   {#if frame && frame.count > 0}
-    <div class="zoom" role="group" aria-label="Zoom">
-      <button onclick={() => setZoom(zoom / 1.6)} disabled={zoom <= 1} title="Zoom out (−)" aria-label="Zoom out">−</button>
+    <div class="zoom float" role="group" aria-label="Zoom">
+      <button onclick={() => setZoom(zoom / 1.6)} disabled={zoom <= 1} title="Zoom out (−)" aria-label="Zoom out"><Icon name="minus" size={14} /></button>
       <span class="level" title="Files too small to draw are merged; zooming in lays them out separately."
         >{Math.round(zoom * 100)}%</span
       >
@@ -614,7 +627,7 @@
         onclick={() => setZoom(zoom * 1.6)}
         disabled={zoom >= MAX_ZOOM}
         title="Zoom in (+)"
-        aria-label="Zoom in">+</button
+        aria-label="Zoom in"><Icon name="plus" size={14} /></button
       >
       <button onclick={resetZoom} disabled={zoom === 1} title="Fit the folder in the window (0)">Fit</button>
     </div>
@@ -622,7 +635,7 @@
 
   {#if menu && frame}
     {@const info = describe(frame, menu.tile)}
-    <div class="menu" style={menuStyle(menu)} role="menu">
+    <div class="menu float" style={menuStyle(menu)} role="menu">
       <div class="head">
         <div class="name">{info.name}</div>
         <div class="path">{info.path}</div>
@@ -651,7 +664,7 @@
       <div class="outline hover" style={box(frame, hover)}></div>
     {/if}
     {@const info = describe(frame, hover)}
-    <div class="tip" style={tipStyle(pointer)}>
+    <div class="tip float" style={tipStyle(pointer)}>
       <div class="name">{info.name}</div>
       <div class="path">{info.path}</div>
       {#each info.lines as line}
@@ -687,35 +700,31 @@
     z-index: 4;
     display: flex;
     align-items: stretch;
-    border: 1px solid #ffffff1f;
-    border-radius: 6px;
-    background: #0d0f13e6;
-    box-shadow: 0 6px 20px #0008;
-    overflow: hidden;
+    padding: 2px;
     font-size: 12px;
   }
   .zoom button {
+    display: grid;
+    place-items: center;
     min-width: 28px;
-    padding: 3px 8px;
+    padding: 4px 8px;
     border: none;
+    border-radius: 7px;
     background: none;
-    color: #c9ced6;
     font: inherit;
     cursor: pointer;
   }
   .zoom button:hover:not(:disabled) {
-    background: #ffffff14;
+    background: var(--hover);
   }
   .zoom button:disabled {
-    opacity: 0.35;
     cursor: default;
   }
   .level {
     display: grid;
     place-items: center;
-    min-width: 48px;
-    color: #8d95a1;
-    border-inline: 1px solid #ffffff1f;
+    min-width: 46px;
+    color: var(--muted);
     cursor: help;
     font-variant-numeric: tabular-nums;
   }
@@ -729,42 +738,32 @@
     min-width: 200px;
     max-width: 300px;
     padding: 4px;
-    border-radius: 6px;
-    background: #191c22f7;
-    border: 1px solid #ffffff24;
-    box-shadow: 0 8px 26px #000a;
     font-size: 12px;
+    /* Not `translate`: the flip is a transform, and both can run at once. */
+    animation: fx-pop 0.16s var(--ease-out) backwards;
   }
   .menu .head {
-    padding: 4px 8px 6px;
-    border-bottom: 1px solid #ffffff14;
+    padding: 5px 8px 6px;
+    border-bottom: 1px solid var(--line);
     margin-bottom: 4px;
   }
   .menu button {
     display: block;
     width: 100%;
-    padding: 5px 8px;
+    padding: 6px 8px;
     border: none;
-    border-radius: 4px;
+    border-radius: 6px;
     background: none;
-    color: #d7dbe2;
     font: inherit;
     text-align: left;
     cursor: pointer;
   }
-  .menu button:hover {
-    background: #2f66c4;
-    color: #fff;
+  .menu button:hover,
+  .menu button:focus-visible {
+    background: var(--chosen);
   }
   .menu button.danger {
-    margin-top: 2px;
-    border-top: 1px solid #ffffff14;
-    border-radius: 0 0 4px 4px;
-    color: #ff9c94;
-  }
-  .menu button.danger:hover {
-    background: #8c2f28;
-    color: #fff;
+    color: var(--danger);
   }
   .outline {
     position: absolute;
@@ -786,29 +785,22 @@
     pointer-events: none;
     width: max-content;
     max-width: 320px;
-    padding: 7px 9px;
-    border-radius: 6px;
-    background: #0d0f13f2;
-    border: 1px solid #ffffff1f;
-    box-shadow: 0 6px 20px #0008;
-    color: #c9ced6;
+    padding: 8px 10px;
     font-size: 12px;
-    line-height: 1.45;
     font-variant-numeric: tabular-nums;
   }
   .name {
-    color: #fff;
     font-weight: 600;
     overflow-wrap: anywhere;
   }
   .path {
-    color: #8d95a1;
+    color: var(--muted);
     margin-bottom: 3px;
     overflow-wrap: anywhere;
   }
   .failure {
     position: absolute;
     inset: auto 16px 16px;
-    color: #ff8d8d;
+    color: var(--danger);
   }
 </style>

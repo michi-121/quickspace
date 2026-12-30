@@ -51,11 +51,13 @@ Implemented so far:
   name, path and size. While a scan runs, folders not yet finished are
   striped and their totals read "so far", and colours stay put as sizes
   change. The footer says which scanner ran, and why, when the MFT wasn't
-  used. The **Analyse** panel asks a model what could be cleaned up, with
+  used. The **Advice** panel asks a model what could be cleaned up, with
   Reveal, Show in treemap and Move to Recycle Bin (through the usual
-  confirmation) on each recommendation. The user's own OpenRouter key is
-  saved in the system credential store; the first analysis shows the exact
-  text that will be sent and asks. Verified on Windows so far.
+  confirmation) on each recommendation. The answer comes from the
+  user's own Claude Code on the same computer (their Claude subscription) or
+  from OpenRouter with their own key, which is saved in the system credential
+  store; the first analysis with either shows the exact text that will be sent
+  and asks. Verified on Windows so far.
 
 Not started: the elevated helper process (today an MFT scan needs the whole
 app to run as administrator), skipping unused MFT records via `$MFT:$BITMAP`,
@@ -72,6 +74,7 @@ cargo run --release -p qs-cli -- --help
 cargo run -p qs-treemap --example render -- --open   # treemap layout preview page
 cargo run --release -p qs-advisor --example digest -- C:\Users --redact   # what the advisor would send
 cargo test -p qs-advisor --test live -- --ignored    # real OpenRouter checks (network, no key)
+cd apps/desktop && npm run check && npm test         # the page
 ```
 
 The desktop app needs Node.js 20+ and the

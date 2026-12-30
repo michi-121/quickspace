@@ -1,16 +1,67 @@
+/* The look of Dash, Lingo, Flashcards and Prep: flat surfaces with a hairline
+   edge, ink as the main accent, one muted colour for what is chosen or free to
+   go. Light and dark follow the system. Every colour outside the treemap's
+   tiles is defined here. */
+
 :root {
-  color-scheme: dark;
-  --bg: #16181c;
-  --panel: #1d2026;
-  --line: #2b2f37;
-  --text: #d7dbe2;
-  --muted: #8d95a1;
-  --accent: #5aa2ff;
-  --danger: #ff7b72;
-  font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+  color-scheme: light;
+  --bg: #f7f7f6;
+  --panel: #ffffff;
+  --panel-2: #efeeec;
+  --line: #00000014;
+  --line-strong: #00000026;
+  --hover: #0000000d;
+  --chosen: #00000012;
+  --text: #262524;
+  --muted: #6b6966;
+  --ink: #262626;
+  --ink-hover: #0a0a0a;
+  --on-ink: #ffffff;
+  --accent: #7a5570;
+  --danger: #a8402c;
+  --danger-bg: #a8402c;
+  --danger-hover: #92341f;
+  --ok: #4b7053;
+  --caution: #8a6317;
+  --float: #ffffff;
+  --float-shadow: 0 12px 32px -12px #0000004d;
+  --scrim: #1c1a1759;
+
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-spring: cubic-bezier(0.34, 1.45, 0.55, 1);
+
+  font-family: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   font-size: 13px;
+  line-height: 1.45;
   color: var(--text);
   background: var(--bg);
+  -webkit-font-smoothing: antialiased;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --bg: #121212;
+    --panel: #1b1b1b;
+    --panel-2: #262626;
+    --line: #ffffff14;
+    --line-strong: #ffffff26;
+    --hover: #ffffff0f;
+    --chosen: #ffffff1a;
+    --text: #e5e3e0;
+    --muted: #9a9793;
+    --ink: #e5e5e5;
+    --ink-hover: #ffffff;
+    --on-ink: #171717;
+    --accent: #c0a0b6;
+    --danger: #e58a6f;
+    --danger-bg: #8f3d2b;
+    --danger-hover: #a34833;
+    --ok: #8fb594;
+    --caution: #d6ac5c;
+    --float: #222222;
+    --float-shadow: 0 12px 32px -8px #00000099;
+    --scrim: #000000a6;
+  }
 }
 
 html,
@@ -20,9 +71,218 @@ body,
   margin: 0;
   overflow: hidden;
 }
-
 button,
 input {
   font: inherit;
   color: inherit;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+/* ---------- controls ---------- */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--panel);
+  white-space: nowrap;
+  cursor: pointer;
+}
+.btn:hover:not(:disabled) {
+  background: linear-gradient(var(--hover), var(--hover)) var(--panel);
+}
+.btn.small {
+  padding: 3px 9px;
+  border-radius: 7px;
+  font-size: 12px;
+}
+.btn.on {
+  background: linear-gradient(var(--chosen), var(--chosen)) var(--panel);
+}
+.btn.primary {
+  border-color: transparent;
+  background: var(--ink);
+  color: var(--on-ink);
+  font-weight: 500;
+}
+.btn.primary:hover:not(:disabled) {
+  background: var(--ink-hover);
+}
+.btn.danger {
+  border-color: transparent;
+  background: var(--danger-bg);
+  color: #fff;
+}
+.btn.danger:hover:not(:disabled) {
+  background: var(--danger-hover);
+}
+.icon-btn {
+  display: inline-grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: none;
+  border-radius: 7px;
+  background: none;
+  color: var(--muted);
+  cursor: pointer;
+}
+.icon-btn:hover:not(:disabled) {
+  background: var(--hover);
+  color: var(--text);
+}
+.link {
+  padding: 2px 4px;
+  border: none;
+  background: none;
+  color: var(--accent);
+  cursor: pointer;
+}
+.link:hover:not(:disabled) {
+  text-decoration: underline;
+}
+button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.field {
+  min-width: 0;
+  padding: 5px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.field::placeholder {
+  color: var(--muted);
+}
+.field:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+/* What floats above the page. */
+.float {
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  background: var(--float);
+  box-shadow: var(--float-shadow);
+}
+
+/* Everything pressed gives a little. */
+button {
+  transition:
+    color 0.15s ease,
+    background-color 0.15s ease,
+    border-color 0.15s ease,
+    opacity 0.15s ease,
+    scale 0.14s var(--ease-out);
+}
+button:not(.no-press):active:not(:disabled) {
+  scale: 0.96;
+}
+
+/* ---------- dialogs: they come up, and go down again ---------- */
+dialog {
+  box-sizing: border-box;
+  padding: 20px 22px 18px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: var(--float-shadow);
+  opacity: 0;
+  translate: 0 8px;
+  scale: 0.98;
+  transition:
+    opacity 0.16s ease,
+    translate 0.2s var(--ease-out),
+    scale 0.2s var(--ease-out),
+    overlay 0.2s allow-discrete,
+    display 0.2s allow-discrete;
+}
+dialog[open] {
+  opacity: 1;
+  translate: 0 0;
+  scale: 1;
+}
+dialog::backdrop {
+  background: var(--scrim);
+  opacity: 0;
+  transition:
+    opacity 0.2s ease,
+    overlay 0.2s allow-discrete,
+    display 0.2s allow-discrete;
+}
+dialog[open]::backdrop {
+  opacity: 1;
+}
+@starting-style {
+  dialog[open] {
+    opacity: 0;
+    translate: 0 8px;
+    scale: 0.98;
+  }
+  dialog[open]::backdrop {
+    opacity: 0;
+  }
+}
+dialog h2 {
+  margin: 0 0 10px;
+  font-size: 16px;
+  font-weight: 600;
+}
+
+/* ---------- coming in ---------- */
+@keyframes fx-appear {
+  from {
+    opacity: 0;
+    translate: 0 5px;
+  }
+}
+.fx-appear {
+  animation: fx-appear 0.24s var(--ease-out) backwards;
+}
+@keyframes fx-pop {
+  from {
+    opacity: 0;
+    translate: 0 -5px;
+    scale: 0.97;
+  }
+}
+.fx-pop {
+  transform-origin: top center;
+  animation: fx-pop 0.18s var(--ease-out) backwards;
+}
+@keyframes fx-side {
+  from {
+    opacity: 0;
+    translate: 24px 0;
+  }
+}
+.fx-side {
+  animation: fx-side 0.28s var(--ease-out) backwards;
+}
+
+/* Less motion asked for: everything lands at once. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after,
+  ::backdrop {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0s !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
