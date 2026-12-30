@@ -83,6 +83,8 @@ struct Settings {
     rescan: bool,
     /// Only kept while `rescan` is on.
     last_scan: Option<String>,
+    /// Look for a newer version by itself; `None` means yes.
+    check_updates: Option<bool>,
     /// `None` means the default model.
     model: Option<String>,
     /// The user has seen what an analysis sends to OpenRouter and agreed to it.
@@ -230,6 +232,7 @@ pub struct SettingsView {
     detail: u32,
     rescan: bool,
     last_scan: Option<String>,
+    check_updates: bool,
     has_key: bool,
     key_hint: Option<String>,
     /// Where the key is kept, for the settings text.
@@ -267,6 +270,7 @@ pub async fn advisor_settings(app: AppHandle) -> Result<SettingsView, String> {
             detail: settings.detail(),
             rescan: settings.rescan,
             last_scan: settings.last_scan.clone(),
+            check_updates: settings.check_updates.unwrap_or(true),
             has_key: key.is_some(),
             key_hint: key.as_deref().map(hint),
             storage: storage_name(),
@@ -293,6 +297,7 @@ pub struct SettingsUpdate {
     detail: Option<u32>,
     rescan: Option<bool>,
     last_scan: Option<String>,
+    check_updates: Option<bool>,
     /// An empty string returns to the default model.
     model: Option<String>,
     consented: Option<bool>,
@@ -309,6 +314,7 @@ impl Settings {
         self.colours = update.colours.unwrap_or(self.colours);
         self.detail = update.detail.filter(|d| DETAIL.contains(d)).or(self.detail);
         self.rescan = update.rescan.unwrap_or(self.rescan);
+        self.check_updates = update.check_updates.or(self.check_updates);
         self.last_scan = match self.rescan {
             true => update.last_scan.clone().or(self.last_scan.take()),
             false => None,

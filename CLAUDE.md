@@ -28,7 +28,8 @@ Run test builds under another identifier: `npx tauri build --debug --no-bundle -
 - Typed paths go through `place.rs` first (`c/`, `~`, `%userprofile%`, `/c/users`, `file:///`). Back to the start screen keeps the finished scan (`kept` in `App.svelte`); while it is there, no layout may be asked for.
 - Taskbar icon: Windows keeps the picture it stored for a program after an update replaced it, so the first run of a version asks it to read the new one (`taskicon.rs`, the same file in all five apps). `SHChangeNotify` or `WM_SETICON` alone did nothing; `SHUpdateImageW` did.
 - Do not change the identifier `dev.quickspace.desktop`.
-- No update check: the repo is private, so the app could not read its releases.
+- Updates: `update.rs` asks GitHub for the newest public release (5 s after the start, then twice a day, switch in Settings) and lists what every missed version brought; the button opens the 404canvas page. While the repo is private GitHub answers 404 and the check says so.
+- "What's new": that it was seen is kept in `App.svelte` (`newsSeen`), never in the card, which is made anew each time the start screen shows.
 
 ## Releasing
 Add the version's section to `CHANGELOG.md` (one line per change a user would notice; it is also the "What's new" card), set the version in `apps/desktop/package.json`, `src-tauri/tauri.conf.json` and `src-tauri/Cargo.toml`, commit with `Cargo.lock`, tag `vX.Y.Z`, push. The workflow tests, builds and leaves a draft release to publish by hand.

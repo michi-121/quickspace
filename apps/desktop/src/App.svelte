@@ -6,6 +6,7 @@
   import Treemap from './lib/treemap/Treemap.svelte';
   import AdvisorPanel from './lib/advisor/AdvisorPanel.svelte';
   import SettingsDialog from './lib/advisor/SettingsDialog.svelte';
+  import Cog from './lib/ui/Cog.svelte';
   import Icon from './lib/ui/Icon.svelte';
   import Mark from './lib/ui/Mark.svelte';
   import Segments from './lib/ui/Segments.svelte';
@@ -143,6 +144,32 @@
       say(`Couldn't read the AI advice settings: ${e}`, true);
     }
   }
+
+  /** Kept here, not in the card: the start screen makes a new one each time it is shown. */
+  function newsSeen() {
+    if (!advisor) return;
+    advisor = { ...advisor, last_seen_version: advisor.version };
+    ipc.advisorSave({ last_seen_version: advisor.version }).catch((e) => say(`Couldn't save that you saw the news: ${e}`, true));
+  }
+
+  let update = $state.raw<ipc.UpdateInfo | null>(null);
+
+  async function lookForUpdate() {
+    update = await ipc.checkUpdate();
+  }
+
+  // Shortly after the start and then twice a day, unless switched off. Offline is no news.
+  onMount(() => {
+    const look = () => {
+      if (advisor?.check_updates) lookForUpdate().catch(() => {});
+    };
+    const soon = setTimeout(look, 5_000);
+    const often = setInterval(look, 12 * 60 * 60 * 1000);
+    return () => {
+      clearTimeout(soon);
+      clearInterval(often);
+    };
+  });
 
   /** Looks for Claude Code. Starts it for its version and sign-in, so not on every settings change. */
   async function loadClaude() {
@@ -480,8 +507,13 @@
       title="Ask an AI model what could be cleaned up"
       onclick={() => (panelOpen = !panelOpen)}><Icon name="advice" />Advice</button
     >
+    {#if update?.newer}
+      <button type="button" class="btn small update fx-pop" title="Version {update.latest} is out" onclick={() => settingsDialog?.open('general')}
+        >Update {update.latest}</button
+      >
+    {/if}
     <button type="button" class="icon-btn" title="Settings (Ctrl+,)" aria-label="Settings" onclick={() => settingsDialog?.open('general')}
-      ><Icon name="cog" size={18} /></button
+      ><Cog size={18} /></button
     >
   </header>
 
@@ -608,7 +640,7 @@
             {/each}
             <button class="btn place" onclick={browse}><Icon name="folder" />Browse…</button>
           </div>
-          <WhatsNew settings={advisor} />
+          <WhatsNew settings={advisor} onseen={newsSeen} />
         {/if}
       </div>
     {/if}
@@ -640,6 +672,8 @@
     onchange={loadAdvisor}
     onlook={loadClaude}
     ongeneral={changeGeneral}
+    {update}
+    oncheck={lookForUpdate}
   />
 
   <!-- Nothing here deletes anything until "Move to Recycle Bin" is pressed.

@@ -1,69 +1,52 @@
 <!--
   "What's new": on the start screen, once after an update, from the
   CHANGELOG.md built into the app. A first start shows nothing (there is no
-  "before" to compare with); it only remembers the version.
+  "before" to compare with); it only remembers the version. Whether it was seen
+  is the owner's to keep: this goes and comes with the start screen, and forgot.
 -->
 <script lang="ts">
   import changelog from '../../../../CHANGELOG.md?raw';
-  import { changesSince, parseChangelog, plainLine } from './changelog';
+  import Changes from './Changes.svelte';
+  import { changesSince, parseChangelog } from './changelog';
+  import { fold } from './fold';
   import * as ipc from './ipc';
 
-  /** `always`: the running version's changes, whether seen or not (in the settings). */
-  let { settings, always = false }: { settings: ipc.AdvisorSettings | null; always?: boolean } = $props();
+  interface Props {
+    settings: ipc.AdvisorSettings | null;
+    /** The running version was seen: remember it. */
+    onseen?: () => void;
+    /** The running version's changes, whether seen or not (in the settings). */
+    always?: boolean;
+  }
+  let { settings, onseen, always = false }: Props = $props();
 
-  let dismissed = $state(false);
+  const entries = parseChangelog(changelog);
   let news = $derived(
     always
-      ? parseChangelog(changelog).filter((e) => e.version === settings?.version)
-      : settings && settings.last_seen_version && !dismissed
-      ? changesSince(parseChangelog(changelog), settings.last_seen_version, settings.version)
-      : [],
+      ? entries.filter((e) => e.version === settings?.version)
+      : settings?.last_seen_version
+        ? changesSince(entries, settings.last_seen_version, settings.version)
+        : [],
   );
 
-  const TAGS: Record<string, string> = { Added: 'New', Changed: 'Improved' };
-
-  const remember = (version: string) => ipc.advisorSave({ last_seen_version: version }).catch(() => {});
-
   $effect(() => {
-    if (!always && settings && !settings.last_seen_version) remember(settings.version);
+    if (!always && settings && !settings.last_seen_version) onseen?.();
   });
-
-  function dismiss() {
-    dismissed = true;
-    if (settings) remember(settings.version);
-  }
 </script>
 
-{#if news.length}
-  <section class="news fx-appear" class:plain={always} aria-label="What's new in {news[0].version}">
-    {#if !always}
+{#if always}
+  <Changes entries={news} />
+{:else if news.length}
+  <section class="news fx-appear" aria-labelledby="news-title" out:fold>
     <header>
-      <h2>What's new in {news[0].version}</h2>
-      <button type="button" class="btn small" onclick={dismiss}>Got it</button>
+      <h2 id="news-title">What's new in {news[0].version}</h2>
+      <button type="button" class="btn small" onclick={onseen}>Got it</button>
     </header>
-    {/if}
-    <div class="body">
-      {#each news as entry (entry.version)}
-        {#if news.length > 1}<h3>{entry.version}</h3>{/if}
-        {#each entry.groups as group}
-          <p class="tag">{TAGS[group.heading] ?? group.heading}</p>
-          <ul>
-            {#each group.items as item}<li>{plainLine(item)}</li>{/each}
-          </ul>
-        {/each}
-      {/each}
-    </div>
+    <div class="body"><Changes entries={news} /></div>
   </section>
 {/if}
 
 <style>
-  .news.plain {
-    width: auto;
-    margin: 8px 0 0;
-    padding: 0;
-    border: 0;
-    background: none;
-  }
   .news {
     box-sizing: border-box;
     width: min(560px, calc(100vw - 48px));
@@ -87,25 +70,9 @@
     font-size: 14px;
     font-weight: 600;
   }
-  h3 {
-    margin: 12px 0 0;
-    font-size: 13px;
-  }
   .body {
     max-height: 32vh;
+    margin-top: 6px;
     overflow-y: auto;
-  }
-  .tag {
-    margin: 10px 0 2px;
-    color: var(--accent);
-    font-size: 12px;
-    font-weight: 500;
-  }
-  ul {
-    margin: 0;
-    padding-left: 18px;
-  }
-  li {
-    margin: 2px 0;
   }
 </style>

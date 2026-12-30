@@ -378,6 +378,8 @@ export interface AdvisorSettings {
   claude_models: string[];
   /** Whether Claude Code may use API settings in the environment; null until asked. */
   claude_env: boolean | null;
+  /** Look for a newer version by itself. */
+  check_updates: boolean;
   version: string;
   /** Empty on a first start. */
   last_seen_version: string;
@@ -472,6 +474,7 @@ export const advisorSave = (
       | 'detail'
       | 'rescan'
       | 'last_scan'
+      | 'check_updates'
       | 'model'
       | 'consented'
       | 'source'
@@ -493,6 +496,16 @@ export const advisorPreview = (source: Source) => invoke<Preview>('advisor_previ
 /** Rejects with "cancelled" if cancelled or if a new scan replaced the tree meanwhile. */
 export const advisorAnalyze = (source: Source) => invoke<Analysis>('advisor_analyze', { source });
 export const advisorCancel = () => invoke<void>('advisor_cancel');
+
+export interface UpdateInfo {
+  latest: string;
+  newer: boolean;
+  /** Every version the update brings, newest first, with its release notes. */
+  missed: { version: string; notes: string }[];
+}
+/** Asks GitHub for the newest release. Rejects with a sentence when it can't tell. */
+export const checkUpdate = () => invoke<UpdateInfo>('check_update');
+export const openDownloadPage = () => invoke<void>('open_download_page');
 
 export const cancelScan = () => invoke<void>('cancel_scan');
 export const pickFolder = () => invoke<string | null>('pick_folder');

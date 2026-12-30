@@ -2,6 +2,20 @@
 
 Every release of QuickSpace. Each version's section is its release notes on GitHub and the "What's new" card in the app.
 
+## [1.2.0] — 2026-12-31
+
+### Added
+- An update check: twice a day by itself, or with "Check now" in Settings, with what the new version brings.
+
+### Changed
+- The settings cog looks and turns as in the other apps.
+- "What's new" folds away, and older versions are a line each.
+
+### Fixed
+- "What's new" came back on the start screen after "Got it".
+- Settings no longer move sideways between tabs when one of them needs a scrollbar.
+- The app's icon is gone from the title bar, as it was meant to be.
+
 ## [1.1.0] — 2026-12-30
 
 ### Added

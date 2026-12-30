@@ -3,8 +3,12 @@
   import { count } from '../format';
   import Picker from '../ui/Picker.svelte';
   import Segments from '../ui/Segments.svelte';
+  import Switch from '../ui/Switch.svelte';
   import { COLOR_MODES } from '../treemap/renderer';
   import WhatsNew from '../WhatsNew.svelte';
+  import Changes from '../Changes.svelte';
+  import { parseGroups } from '../changelog';
+  import { fold } from '../fold';
   import { fits, wordsOf } from '../find';
   import Icon from '../ui/Icon.svelte';
   import type { Snippet } from 'svelte';
@@ -18,8 +22,12 @@
     onlook: () => Promise<void>;
     /** Saves a general setting and puts it to use. */
     ongeneral: (update: Parameters<typeof ipc.advisorSave>[0]) => Promise<void>;
+    /** What the last update check found; null before the first. */
+    update: ipc.UpdateInfo | null;
+    /** Checks now; rejects with a sentence. */
+    oncheck: () => Promise<void>;
   }
-  let { settings, claude, onchange, onlook, ongeneral }: Props = $props();
+  let { settings, claude, onchange, onlook, ongeneral, update, oncheck }: Props = $props();
 
   type Tab = 'general' | 'treemap' | 'advice' | 'privacy';
   /** Laid out as in Prep and the other apps: tabs, and a search across all of them. */
@@ -35,6 +43,35 @@
   /** What each section is found by, next to the words on its rows. */
   let shows = $derived((on: Tab, ...texts: string[]) => (words.length ? fits(words, on, ...texts) : tab === on));
   let news = $state(false);
+  let checking = $state(false);
+  let updateError = $state('');
+  let updateNotes = $derived(
+    update?.newer
+      ? update.missed
+          .map((m) => ({ version: m.version, date: '', groups: parseGroups(m.notes) }))
+          .filter((e) => e.groups.length > 0)
+      : [],
+  );
+
+  async function check() {
+    checking = true;
+    updateError = '';
+    try {
+      await oncheck();
+    } catch (e) {
+      updateError = String(e);
+    }
+    checking = false;
+  }
+
+  async function download() {
+    updateError = '';
+    try {
+      await ipc.openDownloadPage();
+    } catch (e) {
+      updateError = String(e);
+    }
+  }
 
   async function general(update: Parameters<typeof ipc.advisorSave>[0]) {
     saveError = '';
@@ -92,7 +129,7 @@
     tab = on;
     query = '';
     news = false;
-    saveError = '';
+    [saveError, updateError] = ['', ''];
     keyText = '';
     keyStatus = null;
     modelStatus = '';
@@ -237,9 +274,25 @@
     onchange={(id) => general({ rescan: id === 'rescan' })}
   />
 {/snippet}
+{#snippet autoControl()}
+  <Switch
+    label="Check for updates"
+    on={settings?.check_updates ?? false}
+    disabled={!settings}
+    onchange={(check_updates) => general({ check_updates })}
+  />
+{/snippet}
+{#snippet versionControl()}
+  <div class="buttons">
+    <button type="button" class="btn small" disabled={checking} onclick={check}>{checking ? 'Checking…' : 'Check now'}</button>
+    {#if update?.newer}
+      <button type="button" class="btn small primary" onclick={download}>Download {update.latest}</button>
+    {/if}
+  </div>
+{/snippet}
 {#snippet newsControl()}
   <button type="button" class="btn small" aria-expanded={news} onclick={() => (news = !news)}>
-    {news ? 'Hide what’s new' : 'What’s new'}
+    {news ? 'Hide' : 'Show'}
   </button>
 {/snippet}
 {#snippet coloursControl()}
@@ -301,7 +354,7 @@
       {@render row('Theme', '', lookControl)}
     </section>
   {/if}
-  {#if shows('general', 'start opens last place rescan scan again version update what’s new')}
+  {#if shows('general', 'start opens last place rescan scan again version update install download github what’s new')}
     <section>
       <h3>System</h3>
       {@render row(
@@ -313,8 +366,26 @@
           : 'Shows the start screen.',
         openControl,
       )}
-      {@render row(`Version ${settings?.version ?? ''}`, '', newsControl)}
-      {#if news}<WhatsNew {settings} always />{/if}
+      {@render row(
+        'Check for updates',
+        'Asks GitHub for the newest version twice a day. Nothing is downloaded until you do it.',
+        autoControl,
+      )}
+      {@render row(
+        `Version ${settings?.version ?? ''}`,
+        update ? (update.newer ? `Version ${update.latest} is available.` : 'You have the newest version.') : 'Not checked yet.',
+        versionControl,
+      )}
+      {#if updateError}<p class="bad" role="alert">{updateError}</p>{/if}
+      {#if updateNotes.length}
+        <div class="notes">
+          <h3>What’s new in {update?.latest}</h3>
+          <Changes entries={updateNotes} />
+          <p class="note">The button opens the download page. Install it over this version; your settings stay.</p>
+        </div>
+      {/if}
+      {@render row('What’s new', 'What this version brought.', newsControl)}
+      {#if news}<div class="notes" transition:fold><WhatsNew {settings} always /></div>{/if}
     </section>
   {/if}
   {#if shows('treemap', 'colour tiles folders deep detail type size')}
@@ -572,6 +643,8 @@
     min-height: 0;
     padding: 0 20px 20px;
     overflow-y: auto;
+    /* Also on short tabs, or the rows move sideways between tabs. */
+    scrollbar-gutter: stable;
   }
   .set-row {
     display: flex;
@@ -588,6 +661,20 @@
   }
   .control {
     flex: none;
+  }
+  .notes + .set-row,
+  .bad + .set-row {
+    border-top: 1px solid var(--line);
+  }
+  .buttons {
+    display: flex;
+    gap: 6px;
+  }
+  .notes {
+    margin: 2px 0 10px;
+    padding: 12px 14px;
+    border: 1px solid var(--line);
+    border-radius: 10px;
   }
   .none {
     display: none;

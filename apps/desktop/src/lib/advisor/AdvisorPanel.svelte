@@ -13,6 +13,7 @@
   import { prefersReducedMotion } from 'svelte/motion';
   import { fade } from 'svelte/transition';
   import { bytes, count } from '../format';
+  import Cog from '../ui/Cog.svelte';
   import Icon from '../ui/Icon.svelte';
   import Picker from '../ui/Picker.svelte';
   import Segments from '../ui/Segments.svelte';
@@ -305,7 +306,7 @@
 <aside class="advisor" aria-label="AI cleanup advice">
   <header>
     <h2>AI advice</h2>
-    <button class="icon-btn" title="Settings" aria-label="AI advice settings" onclick={onopensettings}><Icon name="settings" /></button>
+    <button class="icon-btn" title="Settings" aria-label="AI advice settings" onclick={onopensettings}><Cog size={16} /></button>
     <button class="icon-btn" title="Close" aria-label="Close the AI panel" onclick={onclose}><Icon name="close" /></button>
   </header>
 

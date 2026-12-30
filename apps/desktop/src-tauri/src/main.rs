@@ -25,6 +25,7 @@ mod place;
 mod taskicon;
 mod titlebar;
 mod trash;
+mod update;
 
 use std::io;
 use std::path::Path;
@@ -677,6 +678,7 @@ fn first_run_of(file: &Path, version: &str) -> bool {
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             build_window(app.handle())?;
             let first_run = app
@@ -713,7 +715,9 @@ fn main() {
             advisor::advisor_claude_status,
             advisor::advisor_preview,
             advisor::advisor_analyze,
-            advisor::advisor_cancel
+            advisor::advisor_cancel,
+            update::check_update,
+            update::open_download_page
         ])
         .run(tauri::generate_context!())
         .expect("error while running QuickSpace");
