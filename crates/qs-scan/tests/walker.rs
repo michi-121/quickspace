@@ -61,8 +61,19 @@ fn populate(root: &Path) -> usize {
     files + 3000
 }
 
-/// Relative path -> (is_dir, logical size of the subtree) from a naive walk.
-fn reference(root: &Path) -> BTreeMap<PathBuf, (bool, u64)> {
+/// What a folder takes up itself, without what is in it: counted on Unix, as
+/// `du` does; Windows reports nothing for it.
+fn own_size(dir: &Path) -> u64 {
+    if cfg!(unix) {
+        fs::metadata(dir).unwrap().len()
+    } else {
+        0
+    }
+}
+
+/// Relative path -> (is_dir, logical size of the subtree) from a naive walk,
+/// and the size of it all.
+fn reference(root: &Path) -> (BTreeMap<PathBuf, (bool, u64)>, u64) {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, (bool, u64)>) -> u64 {
         let mut total = 0;
         for entry in fs::read_dir(dir).unwrap() {
@@ -70,7 +81,7 @@ fn reference(root: &Path) -> BTreeMap<PathBuf, (bool, u64)> {
             let meta = entry.metadata().unwrap();
             let rel = entry.path().strip_prefix(root).unwrap().to_path_buf();
             let size = if meta.is_dir() {
-                walk(root, &entry.path(), out)
+                own_size(&entry.path()) + walk(root, &entry.path(), out)
             } else {
                 meta.len()
             };
@@ -80,8 +91,8 @@ fn reference(root: &Path) -> BTreeMap<PathBuf, (bool, u64)> {
         total
     }
     let mut out = BTreeMap::new();
-    walk(root, root, &mut out);
-    out
+    let total = walk(root, root, &mut out);
+    (out, total)
 }
 
 fn flatten(tree: &Tree) -> BTreeMap<PathBuf, (bool, u64)> {
@@ -100,7 +111,7 @@ fn flatten(tree: &Tree) -> BTreeMap<PathBuf, (bool, u64)> {
 fn matches_reference_walk_at_every_thread_count() {
     let dir = TempDir::new("reference");
     let files = populate(&dir.0);
-    let expected = reference(&dir.0);
+    let (expected, total) = reference(&dir.0);
 
     for threads in [1, 2, 7, 40] {
         let result = scan(
@@ -124,11 +135,6 @@ fn matches_reference_walk_at_every_thread_count() {
         assert_eq!(result.stats.files as usize, files, "threads={threads}");
         assert_eq!(result.stats.unreadable_dirs, 0);
         assert_eq!(flatten(&result.tree), expected, "threads={threads}");
-        let total: u64 = expected
-            .iter()
-            .filter(|(_, (is_dir, _))| !is_dir)
-            .map(|(_, (_, s))| s)
-            .sum();
         assert_eq!(result.tree.node(ROOT).size(), total);
     }
 }
@@ -230,7 +236,7 @@ fn hard_links_count_once() {
     .unwrap();
     let tree = &result.tree;
     tree.validate().unwrap();
-    assert_eq!(tree.node(ROOT).size(), 50_700);
+    assert_eq!(tree.node(ROOT).size(), 50_700 + own_size(&sub));
     let dups = tree
         .nodes()
         .iter()

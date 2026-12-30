@@ -33,7 +33,13 @@ fn a_folder_is_walked_and_says_why() {
     };
     assert_eq!(result.engine, expected);
     assert!(seen.iter().all(|e| *e == expected));
-    assert_eq!(result.tree.node(qs_model::ROOT).size(), 1000);
+    // On Unix a folder counts for what it takes up itself too, as with `du`.
+    let sub = if cfg!(unix) {
+        fs::metadata(dir.join("sub")).unwrap().len()
+    } else {
+        0
+    };
+    assert_eq!(result.tree.node(qs_model::ROOT).size(), 1000 + sub);
     assert_eq!(result.stats.fraction, None);
     fs::remove_dir_all(&dir).unwrap();
 }
