@@ -2,6 +2,20 @@
 
 Every release of QuickSpace. Each version's section is its release notes on GitHub and the "What's new" card in the app.
 
+## [1.0.0] — 2026-12-30
+
+The first stable version.
+
+### Added
+- Settings, with a button of their own at the top right (or Ctrl+,): light, dark or like the system; how the treemap starts, its colours and how many folders deep; and whether QuickSpace scans the last place again when it opens. The settings for AI advice are there too.
+- "What's new" can be read again in the settings.
+
+### Changed
+- The app's icon is now also shown inside the window.
+
+### Fixed
+- The numbers under the size legend no longer run into each other.
+
 ## [0.4.0] — 2026-12-30
 
 ### Added

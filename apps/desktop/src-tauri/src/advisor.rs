@@ -1,5 +1,5 @@
 //! The cleanup advisor's side of the desktop app: the OpenRouter key, the
-//! settings, and the commands that run an analysis, with a model on OpenRouter
+//! settings (the app's few others are in the same file), and the commands that run an analysis, with a model on OpenRouter
 //! or with the user's own Claude Code ([`crate::claude`]).
 //!
 //! Everything that touches the key lives here, in Rust. The webview hands the
@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use qs_advisor::{Advice, Client, Digest, ModelInfo, Options, Usage};
 use qs_model::Tree;
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, State, Theme, WebviewWindow};
 
 use crate::{Session, claude};
 
@@ -36,10 +36,53 @@ pub enum Source {
     Claude,
 }
 
+/// Light or dark, or whatever the system is.
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Look {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Look {
+    /// `None` follows the system.
+    pub fn theme(self) -> Option<Theme> {
+        match self {
+            Look::System => None,
+            Look::Light => Some(Theme::Light),
+            Look::Dark => Some(Theme::Dark),
+        }
+    }
+}
+
+/// How the treemap is coloured when the app starts (`ColorMode` in
+/// `renderer.ts`).
+#[derive(Serialize, Deserialize, Default, Clone, Copy, Debug, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Colours {
+    #[default]
+    Branch,
+    Size,
+    Type,
+}
+
+/// How many folders deep the treemap draws when the app starts.
+const DETAIL: std::ops::RangeInclusive<u32> = 1..=10;
+const DEFAULT_DETAIL: u32 = 3;
+
 /// What is kept between launches, apart from the key.
 #[derive(Serialize, Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(default)]
 struct Settings {
+    look: Look,
+    colours: Colours,
+    detail: Option<u32>,
+    /// Scan `last_scan` again when the app starts.
+    rescan: bool,
+    /// Only kept while `rescan` is on.
+    last_scan: Option<String>,
     /// `None` means the default model.
     model: Option<String>,
     /// The user has seen what an analysis sends to OpenRouter and agreed to it.
@@ -66,6 +109,12 @@ impl Settings {
             .unwrap_or(claude::MODELS[0])
     }
 
+    fn detail(&self) -> u32 {
+        self.detail
+            .filter(|d| DETAIL.contains(d))
+            .unwrap_or(DEFAULT_DETAIL)
+    }
+
     fn model(&self) -> &str {
         self.model.as_deref().unwrap_or(qs_advisor::DEFAULT_MODEL)
     }
@@ -83,6 +132,11 @@ fn load_settings(path: &Path) -> Settings {
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
+}
+
+/// For the window, before its page is there to ask.
+pub fn saved_look(app: &AppHandle) -> Look {
+    settings_path(app).map_or(Look::System, |path| load_settings(&path).look)
 }
 
 /// Written to a neighbour first and renamed over, so a crash can't leave half
@@ -171,6 +225,11 @@ pub struct Advisor {
 
 #[derive(Serialize)]
 pub struct SettingsView {
+    look: Look,
+    colours: Colours,
+    detail: u32,
+    rescan: bool,
+    last_scan: Option<String>,
     has_key: bool,
     key_hint: Option<String>,
     /// Where the key is kept, for the settings text.
@@ -203,6 +262,11 @@ pub async fn advisor_settings(app: AppHandle) -> Result<SettingsView, String> {
         });
         let key = stored_key()?;
         Ok(SettingsView {
+            look: settings.look,
+            colours: settings.colours,
+            detail: settings.detail(),
+            rescan: settings.rescan,
+            last_scan: settings.last_scan.clone(),
             has_key: key.is_some(),
             key_hint: key.as_deref().map(hint),
             storage: storage_name(),
@@ -221,8 +285,14 @@ pub async fn advisor_settings(app: AppHandle) -> Result<SettingsView, String> {
     .await
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub struct SettingsUpdate {
+    look: Option<Look>,
+    colours: Option<Colours>,
+    detail: Option<u32>,
+    rescan: Option<bool>,
+    last_scan: Option<String>,
     /// An empty string returns to the default model.
     model: Option<String>,
     consented: Option<bool>,
@@ -233,11 +303,34 @@ pub struct SettingsUpdate {
     last_seen_version: Option<String>,
 }
 
+impl Settings {
+    fn set_general(&mut self, update: &SettingsUpdate) {
+        self.look = update.look.unwrap_or(self.look);
+        self.colours = update.colours.unwrap_or(self.colours);
+        self.detail = update.detail.filter(|d| DETAIL.contains(d)).or(self.detail);
+        self.rescan = update.rescan.unwrap_or(self.rescan);
+        self.last_scan = match self.rescan {
+            true => update.last_scan.clone().or(self.last_scan.take()),
+            false => None,
+        };
+    }
+}
+
+/// Two saves at once would each write the file without the other's change.
+static SAVING: Mutex<()> = Mutex::new(());
+
 #[tauri::command]
-pub async fn advisor_save(app: AppHandle, update: SettingsUpdate) -> Result<(), String> {
+pub async fn advisor_save(
+    app: AppHandle,
+    window: WebviewWindow,
+    update: SettingsUpdate,
+) -> Result<(), String> {
     let path = settings_path(&app)?;
+    let look = update.look;
     blocking(move || {
+        let _one_at_a_time = SAVING.lock().unwrap_or_else(|e| e.into_inner());
         let mut settings = load_settings(&path);
+        settings.set_general(&update);
         if let Some(model) = update.model {
             let model = model.trim();
             settings.model = (!model.is_empty() && model != qs_advisor::DEFAULT_MODEL)
@@ -260,7 +353,12 @@ pub async fn advisor_save(app: AppHandle, update: SettingsUpdate) -> Result<(), 
         settings.last_seen_version = update.last_seen_version.or(settings.last_seen_version);
         save_settings(&path, &settings).map_err(|e| format!("Couldn't save the settings: {e}"))
     })
-    .await
+    .await?;
+    // The page follows by itself: its colours ask for the window's theme.
+    if let Some(look) = look {
+        window.set_theme(look.theme()).map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// Whether Claude Code is here, new enough and signed in. Costs no tokens, but
@@ -582,6 +680,27 @@ mod tests {
         save_settings(&path, &Settings::default()).unwrap();
         assert_eq!(load_settings(&path), Settings::default());
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn general_settings_change_one_at_a_time() {
+        let mut s = Settings::default();
+        assert_eq!((s.look, s.detail(), s.rescan), (Look::System, 3, false));
+        let update = |json: &str| serde_json::from_str::<SettingsUpdate>(json).unwrap();
+        s.set_general(&update(r#"{"look":"dark","colours":"type","detail":5}"#));
+        s.set_general(&update(r#"{"detail":99}"#));
+        assert_eq!(
+            (s.look, s.colours, s.detail()),
+            (Look::Dark, Colours::Type, 5)
+        );
+        // Where the user scanned is only written down if they asked for it.
+        s.set_general(&update(r#"{"last_scan":"D:\\"}"#));
+        assert_eq!(s.last_scan, None);
+        s.set_general(&update(r#"{"rescan":true,"last_scan":"D:\\"}"#));
+        s.set_general(&update(r#"{"consented":true}"#));
+        assert_eq!(s.last_scan.as_deref(), Some("D:\\"));
+        s.set_general(&update(r#"{"rescan":false}"#));
+        assert_eq!(s.last_scan, None);
     }
 
     #[test]

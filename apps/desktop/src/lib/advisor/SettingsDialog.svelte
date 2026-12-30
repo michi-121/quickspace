@@ -2,7 +2,10 @@
   import * as ipc from '../ipc';
   import { count } from '../format';
   import Picker from '../ui/Picker.svelte';
+  import Mark from '../ui/Mark.svelte';
   import Segments from '../ui/Segments.svelte';
+  import { COLOR_MODES } from '../treemap/renderer';
+  import WhatsNew from '../WhatsNew.svelte';
 
   interface Props {
     settings: ipc.AdvisorSettings | null;
@@ -11,8 +14,23 @@
     onchange: () => void;
     /** Look for Claude Code again. */
     onlook: () => Promise<void>;
+    /** Saves a general setting and puts it to use. */
+    ongeneral: (update: Parameters<typeof ipc.advisorSave>[0]) => Promise<void>;
   }
-  let { settings, claude, onchange, onlook }: Props = $props();
+  let { settings, claude, onchange, onlook, ongeneral }: Props = $props();
+
+  type Tab = 'general' | 'advice';
+  let tab = $state<Tab>('general');
+  let news = $state(false);
+
+  async function general(update: Parameters<typeof ipc.advisorSave>[0]) {
+    saveError = '';
+    try {
+      await ongeneral(update);
+    } catch (e) {
+      saveError = String(e);
+    }
+  }
 
   let source = $derived(ipc.sourceOf(settings, claude));
   let looking = $state(false);
@@ -57,7 +75,10 @@
 
   let chosen = $derived(models.find((m) => m.id === modelText.trim()));
 
-  export function open() {
+  export function open(on: Tab) {
+    tab = on;
+    news = false;
+    saveError = '';
     keyText = '';
     keyStatus = null;
     modelStatus = '';
@@ -67,7 +88,12 @@
     } catch {
       // Already open.
     }
-    loadModels(false);
+    if (on === 'advice') loadModels(false);
+  }
+
+  function show(next: Tab) {
+    tab = next;
+    if (next === 'advice' && !models.length) loadModels(false);
   }
 
   async function loadModels(refresh: boolean) {
@@ -150,9 +176,80 @@
 </script>
 
 <dialog class="settings" bind:this={dialog}>
-  <h2>AI advice settings</h2>
+  <header>
+    <h2>Settings</h2>
+    <Segments
+      label="Settings for"
+      options={[
+        { id: 'general', label: 'General' },
+        { id: 'advice', label: 'AI advice' },
+      ] as const}
+      value={tab}
+      onchange={show}
+    />
+  </header>
 
-  <section>
+  {#if tab === 'general'}
+    <section class="fx-appear">
+      <h3>Appearance</h3>
+      <Segments
+        label="Appearance"
+        options={[
+          { id: 'system', label: 'Like the system' },
+          { id: 'light', label: 'Light' },
+          { id: 'dark', label: 'Dark' },
+        ] as const}
+        value={settings?.look ?? null}
+        onchange={(look) => general({ look })}
+      />
+    </section>
+    <section class="fx-appear">
+      <h3>Treemap</h3>
+      <div class="line">
+        <span>Colour tiles</span>
+        <Segments label="Colour tiles" options={COLOR_MODES} value={settings?.colours ?? null} onchange={(colours) => general({ colours })} />
+      </div>
+      <div class="line">
+        <span>Folders deep</span>
+        <Segments
+          label="Folders deep"
+          options={['1', '2', '3', '4', '5', '6', '8', '10'].map((id) => ({ id, label: id }))}
+          value={settings ? String(settings.detail) : null}
+          onchange={(id) => general({ detail: Number(id) })}
+        />
+      </div>
+      <p class="note">How the treemap starts. The buttons above the picture change it for the moment.</p>
+    </section>
+    <section class="fx-appear">
+      <h3>When QuickSpace opens</h3>
+      <Segments
+        label="When QuickSpace opens"
+        options={[
+          { id: 'start', label: 'Show the start screen' },
+          { id: 'rescan', label: 'Scan the last place again' },
+        ] as const}
+        value={settings ? (settings.rescan ? 'rescan' : 'start') : null}
+        onchange={(id) => general({ rescan: id === 'rescan' })}
+      />
+      {#if settings?.rescan}
+        <p class="note">{settings.last_scan ? `Next time: ${settings.last_scan}` : 'From your next scan on.'}</p>
+      {/if}
+      {#if saveError}<p class="bad" role="alert">{saveError}</p>{/if}
+    </section>
+    <section class="fx-appear">
+      <div class="about">
+        <Mark size={36} />
+        <div>
+          <b>QuickSpace {settings?.version ?? ''}</b>
+          <button type="button" class="link" aria-expanded={news} onclick={() => (news = !news)}>
+            {news ? 'Hide what’s new' : 'What’s new'}
+          </button>
+        </div>
+      </div>
+      {#if news}<WhatsNew {settings} always />{/if}
+    </section>
+  {:else}
+  <section class="fx-appear">
     <h3>Who gives the advice</h3>
     <Segments
       label="Who gives the advice"
@@ -314,9 +411,9 @@
       addresses are replaced first. "Preview what's sent" in the AI panel shows the exact text.
     </p>
   </section>
+  {/if}
 
   <div class="actions">
-    <span class="note">QuickSpace {settings?.version ?? ''}</span>
     <button type="button" class="btn primary" onclick={() => dialog?.close()}>Done</button>
   </div>
 </dialog>
@@ -325,6 +422,30 @@
   .settings {
     width: min(540px, calc(100vw - 48px));
     max-height: calc(100vh - 48px);
+  }
+  header,
+  .line,
+  .about {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  header {
+    margin-bottom: 14px;
+  }
+  header h2 {
+    margin: 0;
+  }
+  .line + .line {
+    margin-top: 8px;
+  }
+  .about {
+    justify-content: flex-start;
+  }
+  .about div {
+    display: grid;
+    justify-items: start;
   }
   h3 {
     margin: 0 0 8px;
@@ -368,7 +489,7 @@
   .actions {
     display: flex;
     align-items: center;
-    justify-content: space-between;
+    justify-content: flex-end;
     /* In sight however long the settings are. */
     position: sticky;
     bottom: -18px;

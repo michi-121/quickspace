@@ -1,6 +1,7 @@
 // Typed wrappers for the Rust commands, and the decoder for qs_view frames.
 // The frame format is documented on `qs_view::encode`.
 
+import type { ColorMode } from './treemap/renderer';
 import { Channel, invoke } from '@tauri-apps/api/core';
 
 export interface View {
@@ -348,7 +349,18 @@ export const sourceOf = (settings: AdvisorSettings | null, claude: ClaudeStatus 
 
 export const CLAUDE_MODELS: Record<string, string> = { sonnet: 'Sonnet', opus: 'Opus' };
 
+/** Light or dark, or whatever the system is. */
+export type Look = 'system' | 'light' | 'dark';
+
+/** The app's settings, of which the advice has the most. */
 export interface AdvisorSettings {
+  look: Look;
+  /** How the treemap starts: its colours, and how many folders deep it draws. */
+  colours: ColorMode;
+  detail: number;
+  /** Scan `last_scan` again at the start; it is only kept while this is on. */
+  rescan: boolean;
+  last_scan: string | null;
   has_key: boolean;
   /** "…" and the last four characters of the saved key. */
   key_hint: string | null;
@@ -455,7 +467,18 @@ export const advisorSave = (
   update: Partial<
     Pick<
       AdvisorSettings,
-      'model' | 'consented' | 'source' | 'claude_consented' | 'claude_model' | 'claude_env' | 'last_seen_version'
+      | 'look'
+      | 'colours'
+      | 'detail'
+      | 'rescan'
+      | 'last_scan'
+      | 'model'
+      | 'consented'
+      | 'source'
+      | 'claude_consented'
+      | 'claude_model'
+      | 'claude_env'
+      | 'last_seen_version'
     >
   >,
 ) =>

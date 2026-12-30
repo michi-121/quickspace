@@ -8,11 +8,14 @@
   import { changesSince, parseChangelog, plainLine } from './changelog';
   import * as ipc from './ipc';
 
-  let { settings }: { settings: ipc.AdvisorSettings | null } = $props();
+  /** `always`: the running version's changes, whether seen or not (in the settings). */
+  let { settings, always = false }: { settings: ipc.AdvisorSettings | null; always?: boolean } = $props();
 
   let dismissed = $state(false);
   let news = $derived(
-    settings && settings.last_seen_version && !dismissed
+    always
+      ? parseChangelog(changelog).filter((e) => e.version === settings?.version)
+      : settings && settings.last_seen_version && !dismissed
       ? changesSince(parseChangelog(changelog), settings.last_seen_version, settings.version)
       : [],
   );
@@ -22,7 +25,7 @@
   const remember = (version: string) => ipc.advisorSave({ last_seen_version: version }).catch(() => {});
 
   $effect(() => {
-    if (settings && !settings.last_seen_version) remember(settings.version);
+    if (!always && settings && !settings.last_seen_version) remember(settings.version);
   });
 
   function dismiss() {
@@ -32,11 +35,13 @@
 </script>
 
 {#if news.length}
-  <section class="news fx-appear" aria-labelledby="news-title">
+  <section class="news fx-appear" class:plain={always} aria-label="What's new in {news[0].version}">
+    {#if !always}
     <header>
-      <h2 id="news-title">What's new in {news[0].version}</h2>
+      <h2>What's new in {news[0].version}</h2>
       <button type="button" class="btn small" onclick={dismiss}>Got it</button>
     </header>
+    {/if}
     <div class="body">
       {#each news as entry (entry.version)}
         {#if news.length > 1}<h3>{entry.version}</h3>{/if}
@@ -52,6 +57,13 @@
 {/if}
 
 <style>
+  .news.plain {
+    width: auto;
+    margin: 8px 0 0;
+    padding: 0;
+    border: 0;
+    background: none;
+  }
   .news {
     box-sizing: border-box;
     width: min(560px, calc(100vw - 48px));

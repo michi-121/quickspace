@@ -7,6 +7,7 @@
   import AdvisorPanel from './lib/advisor/AdvisorPanel.svelte';
   import SettingsDialog from './lib/advisor/SettingsDialog.svelte';
   import Icon from './lib/ui/Icon.svelte';
+  import Mark from './lib/ui/Mark.svelte';
   import Segments from './lib/ui/Segments.svelte';
   import WhatsNew from './lib/WhatsNew.svelte';
   import {
@@ -122,10 +123,15 @@
   );
 
   onMount(async () => {
-    loadAdvisor();
     loadClaude();
+    const settled = loadAdvisor();
     [places, manager] = await Promise.all([ipc.places(), ipc.fileManager()]);
-    const initial = await ipc.startupPath();
+    const asked = await ipc.startupPath();
+    await settled;
+    if (advisor) [colorMode, maxDepth] = [advisor.colours, advisor.detail];
+    // Anything the user started meanwhile goes first.
+    if (scanning || summary) return;
+    const initial = asked ?? (advisor?.rescan ? advisor.last_scan : null);
     if (initial) startScan(initial);
   });
 
@@ -167,6 +173,7 @@
       });
       if (token !== scanToken) return;
       [summary, scanning] = [result, false];
+      if (advisor?.rescan) ipc.advisorSave({ last_scan: target }).catch(() => {});
       requestLayout();
     } catch (e) {
       if (token !== scanToken) return;
@@ -204,6 +211,18 @@
     if (mode === colorMode) return;
     colorMode = mode;
     if (mode === 'type' && !scanning) requestLayout();
+  }
+
+  /** A setting for how the treemap starts also counts for the one on screen. */
+  async function changeGeneral(update: Parameters<typeof ipc.advisorSave>[0]) {
+    if (update.rescan && summary) update.last_scan = path;
+    await ipc.advisorSave(update);
+    await loadAdvisor();
+    if (update.colours) setColorMode(update.colours);
+    if (update.detail && update.detail !== maxDepth) {
+      maxDepth = update.detail;
+      requestLayout();
+    }
   }
 
   function navigate(folder: number) {
@@ -369,6 +388,10 @@
     // goes for any other dialog: its buttons and fields must keep their keys.
     if (doomed || document.querySelector('dialog[open]')) return;
     const typing = e.target instanceof HTMLInputElement;
+    if ((e.ctrlKey || e.metaKey) && e.key === ',') {
+      e.preventDefault();
+      return settingsDialog?.open('general');
+    }
     if ((e.key === 'Backspace' && !typing) || (e.altKey && e.key === 'ArrowLeft')) {
       e.preventDefault();
       return up();
@@ -387,6 +410,7 @@
 
 <main>
   <header>
+    {#if frame || scanning}<Mark size={26} />{/if}
     <form
       onsubmit={(e) => {
         e.preventDefault();
@@ -419,6 +443,9 @@
       aria-pressed={panelOpen}
       title="Ask an AI model what could be cleaned up"
       onclick={() => (panelOpen = !panelOpen)}><Icon name="advice" />Advice</button
+    >
+    <button type="button" class="icon-btn" title="Settings (Ctrl+,)" aria-label="Settings" onclick={() => settingsDialog?.open('general')}
+      ><Icon name="cog" size={18} /></button
     >
   </header>
 
@@ -531,6 +558,7 @@
         {:else if frame}
           <p>Nothing in this folder takes up disk space.</p>
         {:else}
+          <div class="mark"><Mark size={64} /></div>
           <h1>What takes up the space?</h1>
           <p>Pick a drive or folder. Then click a folder in the picture to go into it, and Backspace to go back.</p>
           <div class="places">
@@ -557,7 +585,7 @@
       {deleted}
       {manager}
       onsettingschanged={loadAdvisor}
-      onopensettings={() => settingsDialog?.open()}
+      onopensettings={() => settingsDialog?.open('advice')}
       onclose={() => (panelOpen = false)}
       onshow={navigate}
       onreveal={reveal}
@@ -572,6 +600,7 @@
     {claude}
     onchange={loadAdvisor}
     onlook={loadClaude}
+    ongeneral={changeGeneral}
   />
 
   <!-- Nothing here deletes anything until "Move to Recycle Bin" is pressed.
@@ -775,7 +804,7 @@
     rotate: -90deg;
   }
   .ramp {
-    width: 210px;
+    width: 270px;
     height: 9px;
     border-radius: 3px;
   }
@@ -842,6 +871,9 @@
     text-align: center;
     color: var(--muted);
     pointer-events: none;
+  }
+  .mark {
+    margin-bottom: 10px;
   }
   .empty p {
     margin: 0;

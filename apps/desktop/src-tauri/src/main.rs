@@ -647,6 +647,7 @@ fn build_window(app: &AppHandle) -> tauri::Result<()> {
         .inner_size(1280.0, 820.0)
         .min_inner_size(640.0, 420.0)
         .visible(false)
+        .theme(advisor::saved_look(app).theme())
         .additional_browser_args(BROWSER_ARGS)
         .on_navigation(is_app_url)
         .on_new_window(|_, _| NewWindowResponse::Deny)
