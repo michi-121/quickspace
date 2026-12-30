@@ -496,5 +496,7 @@ export const advisorCancel = () => invoke<void>('advisor_cancel');
 
 export const cancelScan = () => invoke<void>('cancel_scan');
 export const pickFolder = () => invoke<string | null>('pick_folder');
+/** The path meant by what was typed: "c/", "~", "%appdata%", "downloads"… */
+export const resolvePath = (typed: string) => invoke<string>('resolve_path', { typed });
 export const startupPath = () => invoke<string | null>('startup_path');
 export const places = () => invoke<string[]>('places');

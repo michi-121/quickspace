@@ -2,10 +2,12 @@
   import * as ipc from '../ipc';
   import { count } from '../format';
   import Picker from '../ui/Picker.svelte';
-  import Mark from '../ui/Mark.svelte';
   import Segments from '../ui/Segments.svelte';
   import { COLOR_MODES } from '../treemap/renderer';
   import WhatsNew from '../WhatsNew.svelte';
+  import { fits, wordsOf } from '../find';
+  import Icon from '../ui/Icon.svelte';
+  import type { Snippet } from 'svelte';
 
   interface Props {
     settings: ipc.AdvisorSettings | null;
@@ -19,8 +21,19 @@
   }
   let { settings, claude, onchange, onlook, ongeneral }: Props = $props();
 
-  type Tab = 'general' | 'advice';
+  type Tab = 'general' | 'treemap' | 'advice' | 'privacy';
+  /** Laid out as in Prep and the other apps: tabs, and a search across all of them. */
+  const TABS: [Tab, string][] = [
+    ['general', 'General'],
+    ['treemap', 'Treemap'],
+    ['advice', 'AI advice'],
+    ['privacy', 'Privacy'],
+  ];
   let tab = $state<Tab>('general');
+  let query = $state('');
+  let words = $derived(wordsOf(query));
+  /** What each section is found by, next to the words on its rows. */
+  let shows = $derived((on: Tab, ...texts: string[]) => (words.length ? fits(words, on, ...texts) : tab === on));
   let news = $state(false);
 
   async function general(update: Parameters<typeof ipc.advisorSave>[0]) {
@@ -77,6 +90,7 @@
 
   export function open(on: Tab) {
     tab = on;
+    query = '';
     news = false;
     saveError = '';
     keyText = '';
@@ -93,7 +107,22 @@
 
   function show(next: Tab) {
     tab = next;
+    query = '';
     if (next === 'advice' && !models.length) loadModels(false);
+  }
+
+  /** The search reaches the advice settings too, so they need their model list. */
+  function find() {
+    if (words.length && !models.length && !modelsNote) loadModels(false);
+  }
+
+  function step(e: KeyboardEvent) {
+    const by = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
+    if (!by) return;
+    e.preventDefault();
+    const next = (TABS.findIndex(([id]) => id === tab) + by + TABS.length) % TABS.length;
+    show(TABS[next][0]);
+    (e.currentTarget as HTMLElement).querySelectorAll<HTMLElement>('[role=tab]')[next]?.focus();
   }
 
   async function loadModels(refresh: boolean) {
@@ -175,81 +204,129 @@
 
 </script>
 
+{#snippet row(label: string, hint: string, control: Snippet)}
+  <div class="set-row">
+    <div class="words">
+      <div>{label}</div>
+      {#if hint}<div class="note">{hint}</div>{/if}
+    </div>
+    <div class="control">{@render control()}</div>
+  </div>
+{/snippet}
+
+{#snippet lookControl()}
+  <Segments
+    label="Appearance"
+    options={[
+      { id: 'system', label: 'System' },
+      { id: 'light', label: 'Light' },
+      { id: 'dark', label: 'Dark' },
+    ] as const}
+    value={settings?.look ?? null}
+    onchange={(look) => general({ look })}
+  />
+{/snippet}
+{#snippet openControl()}
+  <Segments
+    label="When QuickSpace opens"
+    options={[
+      { id: 'start', label: 'Start screen' },
+      { id: 'rescan', label: 'Last place' },
+    ] as const}
+    value={settings ? (settings.rescan ? 'rescan' : 'start') : null}
+    onchange={(id) => general({ rescan: id === 'rescan' })}
+  />
+{/snippet}
+{#snippet newsControl()}
+  <button type="button" class="btn small" aria-expanded={news} onclick={() => (news = !news)}>
+    {news ? 'Hide what’s new' : 'What’s new'}
+  </button>
+{/snippet}
+{#snippet coloursControl()}
+  <Segments label="Colour tiles" options={COLOR_MODES} value={settings?.colours ?? null} onchange={(colours) => general({ colours })} />
+{/snippet}
+{#snippet detailControl()}
+  <Segments
+    label="Folders deep"
+    options={['1', '2', '3', '4', '5', '6', '8', '10'].map((id) => ({ id, label: id }))}
+    value={settings ? String(settings.detail) : null}
+    onchange={(id) => general({ detail: Number(id) })}
+  />
+{/snippet}
+
 <dialog class="settings" bind:this={dialog}>
   <header>
     <h2>Settings</h2>
-    <Segments
-      label="Settings for"
-      options={[
-        { id: 'general', label: 'General' },
-        { id: 'advice', label: 'AI advice' },
-      ] as const}
-      value={tab}
-      onchange={show}
-    />
+    <button type="button" class="icon-btn" aria-label="Close" title="Close (Esc)" onclick={() => dialog?.close()}><Icon name="close" /></button>
   </header>
+  <div class="head">
+    <!-- svelte-ignore a11y_interactive_supports_focus -->
+    <div class="tabs" role="tablist" aria-label="Settings" onkeydown={step}>
+      {#each TABS as [id, label] (id)}
+        <button
+          type="button"
+          role="tab"
+          class="no-press"
+          aria-selected={tab === id && !words.length}
+          tabindex={tab === id ? 0 : -1}
+          onclick={() => show(id)}>{label}</button
+        >
+      {/each}
+    </div>
+    <input
+      class="field find"
+      type="search"
+      placeholder="Find a setting"
+      aria-label="Find a setting"
+      autocomplete="off"
+      spellcheck="false"
+      maxlength="100"
+      bind:value={query}
+      oninput={find}
+      onkeydown={(e) => {
+        // First it empties the field; only then it closes the dialog.
+        if (e.key !== 'Escape' || !query) return;
+        e.preventDefault();
+        query = '';
+      }}
+    />
+  </div>
 
-  {#if tab === 'general'}
-    <section class="fx-appear">
-      <h3>Appearance</h3>
-      <Segments
-        label="Appearance"
-        options={[
-          { id: 'system', label: 'Like the system' },
-          { id: 'light', label: 'Light' },
-          { id: 'dark', label: 'Dark' },
-        ] as const}
-        value={settings?.look ?? null}
-        onchange={(look) => general({ look })}
-      />
+  {#key words.length ? 'found' : tab}
+  <div class="body fx-appear">
+  {#if saveError}<p class="bad" role="alert">{saveError}</p>{/if}
+  {#if shows('general', 'look appearance theme light dark system colour')}
+    <section>
+      <h3>Look</h3>
+      {@render row('Theme', '', lookControl)}
     </section>
-    <section class="fx-appear">
-      <h3>Treemap</h3>
-      <div class="line">
-        <span>Colour tiles</span>
-        <Segments label="Colour tiles" options={COLOR_MODES} value={settings?.colours ?? null} onchange={(colours) => general({ colours })} />
-      </div>
-      <div class="line">
-        <span>Folders deep</span>
-        <Segments
-          label="Folders deep"
-          options={['1', '2', '3', '4', '5', '6', '8', '10'].map((id) => ({ id, label: id }))}
-          value={settings ? String(settings.detail) : null}
-          onchange={(id) => general({ detail: Number(id) })}
-        />
-      </div>
-      <p class="note">How the treemap starts. The buttons above the picture change it for the moment.</p>
-    </section>
-    <section class="fx-appear">
-      <h3>When QuickSpace opens</h3>
-      <Segments
-        label="When QuickSpace opens"
-        options={[
-          { id: 'start', label: 'Show the start screen' },
-          { id: 'rescan', label: 'Scan the last place again' },
-        ] as const}
-        value={settings ? (settings.rescan ? 'rescan' : 'start') : null}
-        onchange={(id) => general({ rescan: id === 'rescan' })}
-      />
-      {#if settings?.rescan}
-        <p class="note">{settings.last_scan ? `Next time: ${settings.last_scan}` : 'From your next scan on.'}</p>
-      {/if}
-      {#if saveError}<p class="bad" role="alert">{saveError}</p>{/if}
-    </section>
-    <section class="fx-appear">
-      <div class="about">
-        <Mark size={36} />
-        <div>
-          <b>QuickSpace {settings?.version ?? ''}</b>
-          <button type="button" class="link" aria-expanded={news} onclick={() => (news = !news)}>
-            {news ? 'Hide what’s new' : 'What’s new'}
-          </button>
-        </div>
-      </div>
+  {/if}
+  {#if shows('general', 'start opens last place rescan scan again version update what’s new')}
+    <section>
+      <h3>System</h3>
+      {@render row(
+        'When QuickSpace opens',
+        settings?.rescan
+          ? settings.last_scan
+            ? `Scans the last place again. Next time: ${settings.last_scan}`
+            : 'Scans the last place again, from your next scan on.'
+          : 'Shows the start screen.',
+        openControl,
+      )}
+      {@render row(`Version ${settings?.version ?? ''}`, '', newsControl)}
       {#if news}<WhatsNew {settings} always />{/if}
     </section>
-  {:else}
-  <section class="fx-appear">
+  {/if}
+  {#if shows('treemap', 'colour tiles folders deep detail type size')}
+    <section>
+      <h3>How it starts</h3>
+      {@render row('Colour tiles', '', coloursControl)}
+      {@render row('Folders deep', '', detailControl)}
+      <p class="note">The buttons above the picture change it for the moment.</p>
+    </section>
+  {/if}
+  {#if shows('advice', 'ai claude code subscription openrouter api key model sonnet opus sign in')}
+  <section>
     <h3>Who gives the advice</h3>
     <Segments
       label="Who gives the advice"
@@ -261,11 +338,10 @@
       onchange={(id) => save({ source: id })}
     />
     <p class="note">Your Claude subscription through Claude Code on this computer, or your own OpenRouter key.</p>
-    {#if saveError}<p class="bad" role="alert">{saveError}</p>{/if}
   </section>
 
   {#if source === 'claude'}
-    <section class="fx-appear">
+    <section>
       <h3>Claude Code</h3>
       {#if claude === null || looking}
         <p class="note">Looking for Claude Code…</p>
@@ -302,7 +378,7 @@
         {/if}
       {/if}
     </section>
-    <section class="fx-appear">
+    <section>
       <h3>Model</h3>
       <Segments
         label="Claude model"
@@ -313,7 +389,7 @@
       <p class="note">Sonnet is quick and enough for most scans. Opus uses more of your Claude usage.</p>
     </section>
   {:else}
-  <section class="fx-appear">
+  <section>
     <h3>OpenRouter API key</h3>
     {#if settings?.has_key}
       <p class="saved">
@@ -360,7 +436,7 @@
     </p>
   </section>
 
-  <section class="fx-appear">
+  <section>
     <h3>Model</h3>
     <div class="row grow">
       <div class="model">
@@ -396,8 +472,10 @@
   </section>
   {/if}
 
+  {/if}
+  {#if shows('privacy', 'data sent names sizes anthropic openrouter key')}
   <section>
-    <h3>Privacy</h3>
+    <h3>What an analysis sends</h3>
     <p class="note">
       {#if source === 'claude'}
         Claude Code sends the text to Anthropic with your own sign-in. It gets no tools and none of your files.
@@ -412,40 +490,113 @@
     </p>
   </section>
   {/if}
-
-  <div class="actions">
-    <button type="button" class="btn primary" onclick={() => dialog?.close()}>Done</button>
+  <p class="none" role="status">No setting found for “{query.trim()}”.</p>
   </div>
+  {/key}
 </dialog>
 
 <style>
   .settings {
-    width: min(540px, calc(100vw - 48px));
-    max-height: calc(100vh - 48px);
+    width: min(680px, calc(100vw - 48px));
+    height: min(620px, calc(100vh - 48px));
+    padding: 0;
+    overflow: hidden;
+  }
+  .settings[open] {
+    display: flex;
+    flex-direction: column;
   }
   header,
-  .line,
-  .about {
+  .head {
     display: flex;
+    flex: none;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
+    margin: 0 20px;
   }
   header {
-    margin-bottom: 14px;
+    padding-top: 14px;
   }
   header h2 {
     margin: 0;
   }
-  .line + .line {
-    margin-top: 8px;
+  .head {
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 6px 20px;
+    border-bottom: 1px solid var(--line);
   }
-  .about {
-    justify-content: flex-start;
+  .tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 18px;
   }
-  .about div {
-    display: grid;
-    justify-items: start;
+  .tabs button {
+    position: relative;
+    margin-bottom: -1px;
+    padding: 8px 1px 10px;
+    border: none;
+    background: none;
+    color: var(--muted);
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .tabs button:hover,
+  .tabs button[aria-selected='true'] {
+    color: var(--text);
+  }
+  /* Drawn from its middle when the tab is opened. */
+  .tabs button::after {
+    content: '';
+    position: absolute;
+    inset: auto 0 0;
+    height: 2px;
+    background: var(--text);
+    scale: 0 1;
+    transition: scale 0.26s var(--ease-out);
+  }
+  .tabs button[aria-selected='true']::after {
+    scale: 1 1;
+  }
+  .find {
+    flex: 0 1 190px;
+    min-width: 140px;
+    margin-bottom: 6px;
+    padding-block: 4px;
+    font-size: 13px;
+  }
+  .body {
+    flex: 1;
+    min-height: 0;
+    padding: 0 20px 20px;
+    overflow-y: auto;
+  }
+  .set-row {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+    padding: 9px 0;
+  }
+  .set-row + .set-row {
+    border-top: 1px solid var(--line);
+  }
+  .words {
+    flex: 1;
+    min-width: 0;
+  }
+  .control {
+    flex: none;
+  }
+  .none {
+    display: none;
+    padding: 40px 0;
+    color: var(--muted);
+    text-align: center;
+  }
+  .body:not(:has(section)) .none {
+    display: block;
   }
   h3 {
     margin: 0 0 8px;
@@ -454,6 +605,8 @@
   }
   section {
     padding: 14px 0;
+  }
+  section + section {
     border-top: 1px solid var(--line);
   }
   p {
@@ -485,17 +638,5 @@
   form .field {
     flex: 1;
     min-width: 0;
-  }
-  .actions {
-    display: flex;
-    align-items: center;
-    justify-content: flex-end;
-    /* In sight however long the settings are. */
-    position: sticky;
-    bottom: -18px;
-    margin-bottom: -18px;
-    padding: 14px 0 18px;
-    background: var(--panel);
-    border-top: 1px solid var(--line);
   }
 </style>

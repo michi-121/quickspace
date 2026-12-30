@@ -2,6 +2,18 @@
 
 Every release of QuickSpace. Each version's section is its release notes on GitHub and the "What's new" card in the app.
 
+## [1.1.0] — 2026-12-30
+
+### Added
+- A "Start" button that goes back to the start screen. The scan stays at hand: "Back to …" opens it again without scanning.
+- Paths in easier spellings: c/, c:, /c/users, ~/downloads, %userprofile%, in quotes or as file:/// links.
+
+### Changed
+- Settings are sorted into tabs, with a search across all of them.
+
+### Fixed
+- After an update Windows shows the new icon in the taskbar, not the old one it had stored.
+
 ## [1.0.0] — 2026-12-30
 
 The first stable version.

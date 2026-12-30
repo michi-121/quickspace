@@ -22,9 +22,11 @@ Run test builds under another identifier: `npx tauri build --debug --no-bundle -
 - Commands that act on a file take a node id, never a path from the page.
 - No single-instance guard on purpose: starting QuickSpace again as administrator, for a fast scan, has to work while one is open.
 - Look: every colour is a token in `src/app.css`, light and dark by system; only the treemap's tiles have their own (`renderer.ts`). Flat surfaces, IBM Plex Sans, ink as the main accent. Shared parts in `src/lib/ui/`: `Segments` (gliding highlight), `Picker` (instead of native lists), `Icon`. Dialogs animate in CSS, so what they show must stay until they are gone (`named` in `App.svelte`).
-- Settings: one file (`advisor.json`, `Settings` in `advisor.rs`), one dialog (`SettingsDialog.svelte`, tabs General and AI advice), opened from the header or the advice panel. Never keep a user setting in localStorage. Light or dark is the window's own theme (`set_theme`): the page only ever asks `prefers-color-scheme`. The last scanned place is written down only while "Scan the last place again" is on.
+- Settings: one file (`advisor.json`, `Settings` in `advisor.rs`), one dialog (`SettingsDialog.svelte`, laid out as Prep's: tabs General, Treemap, AI advice and Privacy, and a search across them), opened from the header or the advice panel. Never keep a user setting in localStorage. Light or dark is the window's own theme (`set_theme`): the page only ever asks `prefers-color-scheme`. The last scanned place is written down only while "Scan the last place again" is on.
 - The icon is drawn twice: `app-icon.svg` and `src/lib/ui/Mark.svelte`; change both.
 - Title bar: `titlebar.rs`, the same file as in the other four apps; the page sends the colour.
+- Typed paths go through `place.rs` first (`c/`, `~`, `%userprofile%`, `/c/users`, `file:///`). Back to the start screen keeps the finished scan (`kept` in `App.svelte`); while it is there, no layout may be asked for.
+- Taskbar icon: Windows keeps the picture it stored for a program after an update replaced it, so the first run of a version asks it to read the new one (`taskicon.rs`, the same file in all five apps). `SHChangeNotify` or `WM_SETICON` alone did nothing; `SHUpdateImageW` did.
 - Do not change the identifier `dev.quickspace.desktop`.
 - No update check: the repo is private, so the app could not read its releases.
 

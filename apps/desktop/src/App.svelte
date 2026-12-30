@@ -159,8 +159,15 @@
     path = target;
     map?.resetZoom();
     const token = ++scanToken;
+    try {
+      target = await ipc.resolvePath(target);
+    } catch {
+      // Scanned as typed; the scan says what is wrong with it.
+    }
+    if (token !== scanToken) return;
+    path = target;
     // Advice describes one scan: node ids from an earlier one would name other items.
-    [analysis, deleted] = [null, []];
+    [analysis, deleted, kept] = [null, [], null];
     [scanning, progress, summary, frame, timing] = [true, null, null, null, null];
     say('');
     view = { ...view, folder: 0, open: [] };
@@ -187,6 +194,8 @@
   /** Lays out `view` from the finished tree; coalesces requests made while one is in flight. */
   async function requestLayout() {
     if (!view.width || !view.height) return;
+    // On the start screen a kept scan must not draw itself.
+    if (!scanning && !summary) return;
     if (inflight) {
       again = true;
       return;
@@ -262,6 +271,29 @@
     view = { ...view, width: fitted.header.width, height: fitted.header.height, open };
     frame = fitted;
     return fitted;
+  }
+
+  /** The scan left behind for the start screen, so it can be opened again. */
+  let kept = $state.raw<{ frame: Frame; summary: ScanSummary; path: string; analysis: ipc.Analysis | null; deleted: ipc.Deleted[] } | null>(null);
+
+  /** Back to the screen the app starts with. A finished scan stays at hand; a running one stops. */
+  function toStart() {
+    if (scanning) ipc.cancelScan();
+    kept = !scanning && frame && summary ? { frame, summary, path, analysis, deleted } : null;
+    scanToken++;
+    layoutSeq++;
+    map?.resetZoom();
+    [scanning, progress, summary, frame, timing] = [false, null, null, null, null];
+    [analysis, deleted, path] = [null, [], ''];
+    say('');
+  }
+
+  function reopen() {
+    if (!kept) return;
+    // An analysis that ran on meanwhile is newer than the kept one.
+    [frame, summary, path, analysis, deleted] = [kept.frame, kept.summary, kept.path, analysis ?? kept.analysis, kept.deleted];
+    kept = null;
+    requestLayout();
   }
 
   function up() {
@@ -410,7 +442,11 @@
 
 <main>
   <header>
-    {#if frame || scanning}<Mark size={26} />{/if}
+    {#if frame || scanning}
+      <button type="button" class="btn start" title="Back to the start screen{scanning ? ' (stops the scan)' : ''}" onclick={toStart}
+        ><Mark size={20} />Start</button
+      >
+    {/if}
     <form
       onsubmit={(e) => {
         e.preventDefault();
@@ -419,7 +455,7 @@
     >
       <div class="target">
         <Icon name="folder" />
-        <input class="field" bind:value={path} placeholder="Folder or drive to scan, e.g. C:\Users" spellcheck="false" aria-label="Folder to scan" />
+        <input class="field" bind:value={path} placeholder="Folder or drive to scan, e.g. C:\Users, c/ or ~/Downloads" spellcheck="false" aria-label="Folder to scan" />
       </div>
       <button type="button" class="btn" onclick={browse}>Browse…</button>
       {#if scanning}
@@ -561,6 +597,9 @@
           <div class="mark"><Mark size={64} /></div>
           <h1>What takes up the space?</h1>
           <p>Pick a drive or folder. Then click a folder in the picture to go into it, and Backspace to go back.</p>
+          {#if kept}
+            <button class="btn primary place back" onclick={reopen}><Icon name="right" />Back to {kept.path}</button>
+          {/if}
           <div class="places">
             {#each places as place}
               <button class="btn place" onclick={() => startScan(place)}
@@ -676,6 +715,9 @@
     gap: 8px;
     padding: 8px 12px 10px;
     border-bottom: 1px solid var(--line);
+  }
+  .start {
+    padding-left: 7px;
   }
   form {
     display: flex;
@@ -896,6 +938,12 @@
   }
   .place {
     padding: 8px 14px;
+  }
+  .back {
+    margin-top: 16px;
+    pointer-events: auto;
+  }
+  .place:not(:global(.primary)) {
     color: var(--text);
   }
   .bar {

@@ -21,6 +21,8 @@
 
 mod advisor;
 mod claude;
+mod place;
+mod taskicon;
 mod titlebar;
 mod trash;
 
@@ -35,7 +37,7 @@ use qs_view::{TypeIndex, View};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::{Channel, InvokeBody, InvokeResponseBody, Request, Response};
 use tauri::webview::{NewWindowResponse, PageLoadEvent};
-use tauri::{AppHandle, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, State, Url, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 use tauri_plugin_dialog::DialogExt;
 
 #[derive(Default)]
@@ -660,10 +662,32 @@ fn build_window(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+/// Whether `version` runs for the first time, noting it in `file`. When that
+/// can't be written the answer is no, or it would be yes at every start.
+fn first_run_of(file: &Path, version: &str) -> bool {
+    if std::fs::read_to_string(file).is_ok_and(|last| last.trim() == version) {
+        return false;
+    }
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(file, version).is_ok()
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| Ok(build_window(app.handle())?))
+        .setup(|app| {
+            build_window(app.handle())?;
+            let first_run = app
+                .path()
+                .app_config_dir()
+                .is_ok_and(|dir| first_run_of(&dir.join("last-run"), env!("CARGO_PKG_VERSION")));
+            if first_run {
+                taskicon::refresh(app.config().product_name.as_deref());
+            }
+            Ok(())
+        })
         .manage(Session::default())
         .manage(advisor::Advisor::default())
         .invoke_handler(tauri::generate_handler![
@@ -677,6 +701,7 @@ fn main() {
             file_manager,
             pick_folder,
             startup_path,
+            place::resolve_path,
             places,
             titlebar::tint_title_bar,
             advisor::advisor_settings,
@@ -697,6 +722,16 @@ fn main() {
 #[cfg(test)]
 mod window_tests {
     use super::*;
+
+    #[test]
+    fn a_version_runs_for_the_first_time_once() {
+        let dir = std::env::temp_dir().join(format!("quickspace-first-run-{}", std::process::id()));
+        let file = dir.join("config").join("last-run");
+        assert!(first_run_of(&file, "1.0.0"));
+        assert!(!first_run_of(&file, "1.0.0"));
+        assert!(first_run_of(&file, "1.1.0"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_window_only_shows_the_apps_own_page() {
