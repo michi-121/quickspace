@@ -2,6 +2,11 @@
 
 Every release of QuickSpace. Each version's section is its release notes on GitHub and the "What's new" card in the app.
 
+## [1.4.0] — 2026-12-31
+
+### Added
+- Updates install with one click: the Install button in Settings downloads the new version, checks its signature, installs it and restarts QuickSpace (Windows and macOS). This version itself still has to be installed by hand.
+
 ## [1.3.0] — 2026-12-31
 
 ### Added

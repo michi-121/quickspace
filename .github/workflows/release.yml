@@ -11,14 +11,21 @@ permissions:
 # The release is a draft: look at it, then publish it by hand. Its notes are the
 # version's CHANGELOG.md section, and a tag without one is refused. Actions are
 # pinned to commits.
+#
+# Update signing: the build job signs each build with the updater key (secrets
+# TAURI_SIGNING_PRIVATE_KEY and _PASSWORD; the app holds the public key,
+# tauri.conf.json plugins.updater.pubkey). That job runs npm and cargo code, so
+# it can't write to the repo; the draft is made by a job that runs none of it.
 
 jobs:
   check:
     runs-on: ubuntu-22.04
     outputs:
-      notes: ${{ steps.notes.outputs.notes }}
+      version: ${{ steps.notes.outputs.version }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 22
@@ -34,7 +41,8 @@ jobs:
             echo "tag $TAG, package.json $PKG, tauri.conf.json $CONF, Cargo.toml $CARGO must agree"; exit 1
           fi
           python3 .github/changelog_notes.py "$PKG" > notes.md
-          { echo 'notes<<END_OF_NOTES'; cat notes.md; echo 'END_OF_NOTES'; } >> "$GITHUB_OUTPUT"
+          cat notes.md
+          echo "version=$PKG" >> "$GITHUB_OUTPUT"
       - name: Install Linux Dependencies
         run: |
           sudo apt-get update
@@ -47,27 +55,33 @@ jobs:
           rustup toolchain install stable --profile minimal
           cargo +stable test --workspace --locked
 
-  publish-tauri:
+  build:
     needs: check
     permissions:
-      contents: write
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: "macos-latest"
-            args: "--target aarch64-apple-darwin"
+            target: aarch64-apple-darwin
+            label: aarch64
           - platform: "macos-latest"
-            args: "--target x86_64-apple-darwin"
+            target: x86_64-apple-darwin
+            label: x64
           - platform: "ubuntu-22.04"
-            args: ""
+            target: x86_64-unknown-linux-gnu
+            label: linux
           - platform: "windows-latest"
-            args: ""
+            target: x86_64-pc-windows-msvc
+            label: windows
 
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
 
       - name: Install Node.js
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
@@ -91,15 +105,66 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
-      - name: Build Tauri App
-        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+      - name: Build
+        shell: bash
+        working-directory: apps/desktop
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ matrix.target }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri build --target "$TARGET" --ci
+
+      # The updater's files: on Windows the installers themselves, on macOS the
+      # app as a .tar.gz; each with the signature Tauri made for it.
+      - name: Collect
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          LABEL: ${{ matrix.label }}
+        run: |
+          set -euo pipefail
+          OUT="target/$TARGET/release/bundle"
+          mkdir upload
+          case "$RUNNER_OS" in
+            Windows) cp "$OUT"/nsis/*-setup.exe "$OUT"/nsis/*-setup.exe.sig "$OUT"/msi/*.msi "$OUT"/msi/*.msi.sig upload/ ;;
+            macOS)
+              cp "$OUT"/dmg/*.dmg upload/
+              cp "$OUT/macos/QuickSpace.app.tar.gz" "upload/QuickSpace_$LABEL.app.tar.gz"
+              cp "$OUT/macos/QuickSpace.app.tar.gz.sig" "upload/QuickSpace_$LABEL.app.tar.gz.sig" ;;
+            Linux) cp "$OUT"/deb/*.deb "$OUT"/rpm/*.rpm "$OUT"/appimage/*.AppImage upload/ ;;
+          esac
+          ls -l upload
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          projectPath: "apps/desktop"
-          args: ${{ matrix.args }}
-          tagName: ${{ github.ref_name }}
-          releaseName: "QuickSpace ${{ github.ref_name }}"
-          releaseBody: ${{ needs.check.outputs.notes }}
-          releaseDraft: true
-          prerelease: false
+          name: build-${{ matrix.label }}
+          path: upload/
+          if-no-files-found: error
+          retention-days: 3
+
+  draft:
+    # Runs no npm or cargo code: writes latest.json and makes the draft.
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: build-*
+          path: upload
+          merge-multiple: true
+      - name: Draft release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 .github/changelog_notes.py "$VERSION" > notes.md
+          python3 .github/latest_json.py "$VERSION" notes.md upload
+          gh release create "$TAG" --repo "$REPO" --draft --title "QuickSpace $TAG" --notes-file notes.md upload/*

@@ -3,6 +3,7 @@
 
 import type { ColorMode } from './treemap/renderer';
 import { Channel, invoke } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 
 export interface View {
   folder: number;
@@ -500,11 +501,33 @@ export const advisorCancel = () => invoke<void>('advisor_cancel');
 export interface UpdateInfo {
   latest: string;
   newer: boolean;
+  /** Whether this system can install it from here; otherwise only the download page. */
+  installs: boolean;
   /** Every version the update brings, newest first, with its release notes. */
   missed: { version: string; notes: string }[];
 }
 /** Asks GitHub for the newest release. Rejects with a sentence when it can't tell. */
 export const checkUpdate = () => invoke<UpdateInfo>('check_update');
+/**
+ * Downloads the newest version, checks its signature, installs it and restarts.
+ * `onprogress` gets the percent downloaded, -1 while the size is unknown. Only
+ * returns when it failed.
+ */
+export async function installUpdate(onprogress: (percent: number) => void): Promise<void> {
+  const off = await listen<number>('update-progress', (e) => onprogress(e.payload));
+  try {
+    await invoke<void>('install_update');
+  } finally {
+    off();
+  }
+}
+/** The install button's words: null before it is pressed, then the progress. */
+export function installLabel(version: string, progress: number | null): string {
+  if (progress === null) return `Install ${version}`;
+  if (progress < 0) return 'Downloading…';
+  if (progress >= 100) return 'Installing…';
+  return `Downloading ${progress}%`;
+}
 export const openDownloadPage = () => invoke<void>('open_download_page');
 
 export const cancelScan = () => invoke<void>('cancel_scan');

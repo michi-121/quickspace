@@ -63,6 +63,20 @@
     checking = false;
   }
 
+  /** Percent downloaded while an update installs (-1: size unknown); null otherwise. */
+  let installing = $state<number | null>(null);
+
+  async function install() {
+    updateError = '';
+    installing = -1;
+    try {
+      await ipc.installUpdate((percent) => (installing = percent));
+    } catch (e) {
+      updateError = String(e);
+    }
+    installing = null;
+  }
+
   async function download() {
     updateError = '';
     try {
@@ -282,9 +296,16 @@
 {/snippet}
 {#snippet versionControl()}
   <div class="buttons">
-    <button type="button" class="btn small" disabled={checking} onclick={check}>{checking ? 'Checking…' : 'Check now'}</button>
+    <button type="button" class="btn small" disabled={checking || installing !== null} onclick={check}>{checking ? 'Checking…' : 'Check now'}</button>
     {#if update?.newer}
-      <button type="button" class="btn small primary" onclick={download}>Download {update.latest}</button>
+      {#if update.installs}
+        <button type="button" class="btn small" title="The download page, to install it yourself" onclick={download}>Download</button>
+        <button type="button" class="btn small primary" disabled={installing !== null} onclick={install}
+          >{ipc.installLabel(update.latest, installing)}</button
+        >
+      {:else}
+        <button type="button" class="btn small primary" onclick={download}>Download {update.latest}</button>
+      {/if}
     {/if}
   </div>
 {/snippet}
@@ -361,7 +382,7 @@
       )}
       {@render row(
         'Check for updates',
-        'Asks GitHub for the newest version twice a day. Nothing is downloaded until you do it.',
+        'Asks GitHub for the newest version twice a day. Nothing is downloaded until you say so.',
         autoControl,
       )}
       {@render row(
@@ -374,7 +395,9 @@
         <div class="notes">
           <h3>What’s new in {update?.latest}</h3>
           <Changes entries={updateNotes} />
-          <p class="note">The button opens the download page. Install it over this version; your settings stay.</p>
+          <p class="note">{update?.installs
+              ? 'Install downloads it, checks its signature, installs it and restarts QuickSpace. Windows may ask for your permission. Your settings stay.'
+              : 'The button opens the download page. Install it over this version; your settings stay.'}</p>
         </div>
       {/if}
       <div class="history">

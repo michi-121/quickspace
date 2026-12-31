@@ -676,9 +676,12 @@ fn first_run_of(file: &Path, version: &str) -> bool {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_opener::init());
+    #[cfg(any(windows, target_os = "macos"))]
+    let builder = builder.plugin(tauri_plugin_updater::Builder::new().build());
+    builder
         .setup(|app| {
             build_window(app.handle())?;
             let first_run = app
@@ -717,6 +720,7 @@ fn main() {
             advisor::advisor_analyze,
             advisor::advisor_cancel,
             update::check_update,
+            update::install_update,
             update::open_download_page
         ])
         .run(tauri::generate_context!())

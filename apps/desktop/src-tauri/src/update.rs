@@ -1,6 +1,7 @@
 //! The update check, as in the other apps: asks GitHub for the newest release
-//! and says what every version since this one brought. Nothing is downloaded;
-//! the page's button opens the download page, whose address is fixed here.
+//! and says what every version since this one brought. Installing it is up to
+//! the user: [`install_update`] on Windows and macOS, or the download page,
+//! whose address is fixed here.
 
 use std::time::Duration;
 
@@ -11,6 +12,8 @@ use tauri_plugin_opener::OpenerExt;
 
 const RELEASES: &str = "https://api.github.com/repos/michi-121/quickspace";
 const DOWNLOAD_PAGE: &str = "https://404canvas.ch/projects/quickspace";
+
+const CAN_INSTALL: bool = cfg!(any(windows, target_os = "macos"));
 
 /// The most versions and characters per version listed before an update.
 const MISSED_MAX: usize = 10;
@@ -26,6 +29,9 @@ pub struct ReleaseNotes {
 pub struct UpdateInfo {
     latest: String,
     newer: bool,
+    /// Whether this system can install it from here (not Linux, where the
+    /// package came from a package manager or a file).
+    installs: bool,
     /// Every version the update brings, newest first.
     missed: Vec<ReleaseNotes>,
 }
@@ -114,6 +120,7 @@ fn check(base: &str, current: &str) -> Result<UpdateInfo, String> {
     Ok(UpdateInfo {
         latest,
         newer,
+        installs: CAN_INSTALL,
         missed: list,
     })
 }
@@ -123,6 +130,52 @@ pub async fn check_update() -> Result<UpdateInfo, String> {
     tauri::async_runtime::spawn_blocking(|| check(RELEASES, env!("CARGO_PKG_VERSION")))
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// How much of the download is there, in percent; -1 while its size is unknown.
+#[cfg(any(windows, target_os = "macos"))]
+fn percent(done: u64, total: Option<u64>) -> i64 {
+    match total {
+        Some(total) if total > 0 => (done.min(total) * 100 / total) as i64,
+        _ => -1,
+    }
+}
+
+/// Downloads the newest release, checks its signature against the key built into
+/// this app (tauri.conf.json, plugins.updater.pubkey), installs it and restarts.
+/// Anything not signed with the release key is refused. Progress goes out as
+/// "update-progress". Only returns when it failed.
+#[cfg(any(windows, target_os = "macos"))]
+#[tauri::command]
+pub async fn install_update(app: AppHandle) -> Result<(), String> {
+    use tauri::Emitter;
+    use tauri_plugin_updater::UpdaterExt;
+    let update = app
+        .updater()
+        .map_err(|e| e.to_string())?
+        .check()
+        .await
+        .map_err(|e| format!("Couldn't get the update: {e}"))?
+        .ok_or("There is no newer version to install.")?;
+    let mut done = 0;
+    let progress = app.clone();
+    update
+        .download_and_install(
+            move |chunk, total| {
+                done += chunk as u64;
+                let _ = progress.emit("update-progress", percent(done, total));
+            },
+            || {},
+        )
+        .await
+        .map_err(|e| format!("Couldn't install the update: {e}"))?;
+    app.restart()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[tauri::command]
+pub async fn install_update() -> Result<(), String> {
+    Err("Update QuickSpace the way you installed it.".into())
 }
 
 #[tauri::command]
@@ -196,6 +249,15 @@ mod tests {
             let found = check(&base, "1.1.0").unwrap();
             assert!(!found.newer && found.missed.is_empty());
         }
+    }
+
+    #[cfg(any(windows, target_os = "macos"))]
+    #[test]
+    fn progress_is_a_percentage_or_unknown() {
+        assert_eq!(percent(50, Some(200)), 25);
+        assert_eq!(percent(300, Some(200)), 100);
+        assert_eq!(percent(5, None), -1);
+        assert_eq!(percent(5, Some(0)), -1);
     }
 
     #[test]
