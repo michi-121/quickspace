@@ -2,6 +2,11 @@
 
 Every release of QuickSpace. Each version's section is its release notes on GitHub and the "What's new" card in the app.
 
+## [1.2.1] — 2026-12-31
+
+### Changed
+- Scrollbars are slim and rounded, the same in all windows and in the app's colours.
+
 ## [1.2.0] — 2026-12-31
 
 ### Added

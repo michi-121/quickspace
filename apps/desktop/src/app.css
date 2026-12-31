@@ -80,10 +80,6 @@ input {
   outline: 2px solid var(--accent);
   outline-offset: 1px;
 }
-* {
-  scrollbar-width: thin;
-  scrollbar-color: var(--line-strong) transparent;
-}
 
 /* ---------- controls ---------- */
 .btn {
