@@ -26,6 +26,18 @@
   --float: #ffffff;
   --float-shadow: 0 12px 32px -12px #0000004d;
   --scrim: #1c1a1759;
+  /* controls.css */
+  --ctl-bar: #00000033;
+  --ctl-bar-on: #0000005c;
+  --ctl-text: var(--text);
+  --ctl-soft: var(--muted);
+  --ctl-panel: var(--float);
+  --ctl-line: var(--line-strong);
+  --ctl-line-soft: var(--line);
+  --ctl-hover: var(--hover);
+  --ctl-accent: var(--accent);
+  --ctl-accent-soft: color-mix(in srgb, var(--accent) 14%, transparent);
+  --ctl-shadow: #0000004d;
 
   --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
   --ease-spring: cubic-bezier(0.34, 1.45, 0.55, 1);
@@ -61,6 +73,9 @@
     --float: #222222;
     --float-shadow: 0 12px 32px -8px #00000099;
     --scrim: #000000a6;
+    --ctl-bar: #ffffff2e;
+    --ctl-bar-on: #ffffff57;
+    --ctl-shadow: #000000a6;
   }
 }
 

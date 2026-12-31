@@ -5,7 +5,7 @@
   import Segments from '../ui/Segments.svelte';
   import Switch from '../ui/Switch.svelte';
   import { COLOR_MODES } from '../treemap/renderer';
-  import WhatsNew from '../WhatsNew.svelte';
+  import { RELEASES } from '../releases';
   import Changes from '../Changes.svelte';
   import { parseGroups } from '../changelog';
   import { fold } from '../fold';
@@ -42,7 +42,6 @@
   let words = $derived(wordsOf(query));
   /** What each section is found by, next to the words on its rows. */
   let shows = $derived((on: Tab, ...texts: string[]) => (words.length ? fits(words, on, ...texts) : tab === on));
-  let news = $state(false);
   let checking = $state(false);
   let updateError = $state('');
   let updateNotes = $derived(
@@ -128,7 +127,6 @@
   export function open(on: Tab) {
     tab = on;
     query = '';
-    news = false;
     [saveError, updateError] = ['', ''];
     keyText = '';
     keyStatus = null;
@@ -290,11 +288,6 @@
     {/if}
   </div>
 {/snippet}
-{#snippet newsControl()}
-  <button type="button" class="btn small" aria-expanded={news} onclick={() => (news = !news)}>
-    {news ? 'Hide' : 'Show'}
-  </button>
-{/snippet}
 {#snippet coloursControl()}
   <Segments label="Colour tiles" options={COLOR_MODES} value={settings?.colours ?? null} onchange={(colours) => general({ colours })} />
 {/snippet}
@@ -354,7 +347,7 @@
       {@render row('Theme', '', lookControl)}
     </section>
   {/if}
-  {#if shows('general', 'start opens last place rescan scan again version update install download github what’s new')}
+  {#if shows('general', 'start opens last place rescan scan again version update install download github release history changelog what’s new')}
     <section>
       <h3>System</h3>
       {@render row(
@@ -384,8 +377,11 @@
           <p class="note">The button opens the download page. Install it over this version; your settings stay.</p>
         </div>
       {/if}
-      {@render row('What’s new', 'What this version brought.', newsControl)}
-      {#if news}<div class="notes" transition:fold><WhatsNew {settings} always /></div>{/if}
+      <div class="history">
+        <div>Release history</div>
+        <div class="note">What each version brought, newest first.</div>
+        <div class="releases"><Changes entries={RELEASES} installed={settings?.version ?? ''} /></div>
+      </div>
     </section>
   {/if}
   {#if shows('treemap', 'colour tiles folders deep detail type size')}
@@ -662,9 +658,15 @@
   .control {
     flex: none;
   }
-  .notes + .set-row,
-  .bad + .set-row {
+  .history {
+    padding: 9px 0;
     border-top: 1px solid var(--line);
+  }
+  .releases {
+    max-height: 260px;
+    margin-top: 4px;
+    padding-right: 6px;
+    overflow-y: auto;
   }
   .buttons {
     display: flex;

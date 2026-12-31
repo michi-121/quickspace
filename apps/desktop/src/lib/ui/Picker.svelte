@@ -148,8 +148,9 @@
   {#if open}
     <!-- The mouse must not take the focus from the field, which closes the list. -->
     <div
-      class="list float fx-pop"
+      class="list float fx-drop"
       class:up
+      class:is-up={up}
       class:wide={search}
       id="{uid}-list"
       role="listbox"

@@ -2,6 +2,18 @@
 
 Every release of QuickSpace. Each version's section is its release notes on GitHub and the "What's new" card in the app.
 
+## [1.3.0] — 2026-12-31
+
+### Added
+- Settings has the release history beside the update check: every version so far, each opening to what it brought.
+
+### Changed
+- The "What's new" row in Settings is gone; the release history takes its place.
+
+### Fixed
+- Scrollbars can be seen again: in 1.2.1 they had no colour.
+- Lists that drop down from a button unroll with their words standing still. Before, the words slid down, or up on closing, and looked bolder for a moment.
+
 ## [1.2.1] — 2026-12-31
 
 ### Changed

@@ -5,38 +5,29 @@
   is the owner's to keep: this goes and comes with the start screen, and forgot.
 -->
 <script lang="ts">
-  import changelog from '../../../../CHANGELOG.md?raw';
   import Changes from './Changes.svelte';
-  import { changesSince, parseChangelog } from './changelog';
+  import { changesSince } from './changelog';
   import { fold } from './fold';
   import * as ipc from './ipc';
+  import { RELEASES } from './releases';
 
   interface Props {
     settings: ipc.AdvisorSettings | null;
     /** The running version was seen: remember it. */
     onseen?: () => void;
-    /** The running version's changes, whether seen or not (in the settings). */
-    always?: boolean;
   }
-  let { settings, onseen, always = false }: Props = $props();
+  let { settings, onseen }: Props = $props();
 
-  const entries = parseChangelog(changelog);
   let news = $derived(
-    always
-      ? entries.filter((e) => e.version === settings?.version)
-      : settings?.last_seen_version
-        ? changesSince(entries, settings.last_seen_version, settings.version)
-        : [],
+    settings?.last_seen_version ? changesSince(RELEASES, settings.last_seen_version, settings.version) : [],
   );
 
   $effect(() => {
-    if (!always && settings && !settings.last_seen_version) onseen?.();
+    if (settings && !settings.last_seen_version) onseen?.();
   });
 </script>
 
-{#if always}
-  <Changes entries={news} />
-{:else if news.length}
+{#if news.length}
   <section class="news fx-appear" aria-labelledby="news-title" out:fold>
     <header>
       <h2 id="news-title">What's new in {news[0].version}</h2>
