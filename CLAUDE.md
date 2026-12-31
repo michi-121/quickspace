@@ -28,7 +28,7 @@ Run test builds under another identifier: `npx tauri build --debug --no-bundle -
 - Typed paths go through `place.rs` first (`c/`, `~`, `%userprofile%`, `/c/users`, `file:///`). Back to the start screen keeps the finished scan (`kept` in `App.svelte`); while it is there, no layout may be asked for.
 - Taskbar icon: Windows keeps the picture it stored for a program after an update replaced it, so the first run of a version asks it to read the new one (`taskicon.rs`, the same file in all five apps). `SHChangeNotify` or `WM_SETICON` alone did nothing; `SHUpdateImageW` did.
 - Do not change the identifier `dev.quickspace.desktop`.
-- Updates: `update.rs` asks GitHub for the newest public release (5 s after the start, then twice a day, switch in Settings) and lists what every missed version brought; the button opens the 404canvas page. While the repo is private GitHub answers 404 and the check says so.
+- Updates: `update.rs` asks GitHub for the newest public release (5 s after the start, then twice a day, switch in Settings) and lists what every missed version brought; the button opens the 404canvas page. This needs the repo to stay public: a private one answers 404, and the check says so.
 - "What's new": that it was seen is kept in `App.svelte` (`newsSeen`), never in the card, which is made anew each time the start screen shows.
 
 ## Releasing
